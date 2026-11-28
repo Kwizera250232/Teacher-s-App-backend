@@ -58,7 +58,7 @@ router.get('/info', (_req, res) => {
   });
 });
 
-router.post('/mtn/request', authenticateToken, async (req, res) => {
+async function createDonation(req, res, userId) {
   const phone = req.body.phone;
   const amount = parseInt(req.body.amount, 10);
   if (!phone) return res.status(400).json({ error: 'MTN phone number is required.' });
@@ -83,7 +83,7 @@ router.post('/mtn/request', authenticateToken, async (req, res) => {
       status = result.status;
       mode = 'mtn_sandbox';
     } else {
-      referenceId = `demo-${crypto.randomBytes(8).toString('hex')}-${req.user.id}`;
+      referenceId = `demo-${crypto.randomBytes(8).toString('hex')}-${userId || 'guest'}`;
       status = 'SUCCESSFUL';
       mode = 'demo';
     }
@@ -91,7 +91,7 @@ router.post('/mtn/request', authenticateToken, async (req, res) => {
     await pool.query(
       `INSERT INTO donations (user_id, phone, amount, reference_id, status, mode)
        VALUES ($1,$2,$3,$4,$5,$6)`,
-      [req.user.id, phone, amount, referenceId, status, mode]
+      [userId, phone, amount, referenceId, status, mode]
     );
 
     res.status(202).json({
@@ -107,6 +107,35 @@ router.post('/mtn/request', authenticateToken, async (req, res) => {
   } catch (err) {
     console.error('[donate request]', err.message);
     res.status(502).json({ error: err.message || 'Payment request failed.' });
+  }
+}
+
+router.post('/mtn/request', authenticateToken, (req, res) => createDonation(req, res, req.user.id));
+
+// Public donation — landing-page visitors can donate without an account.
+router.post('/public/mtn/request', (req, res) => createDonation(req, res, null));
+
+// Public status check — the reference is a UUID, so unguessable.
+router.get('/public/mtn/status/:referenceId', async (req, res) => {
+  try {
+    await ensureDonationsTable();
+    const row = await pool.query('SELECT * FROM donations WHERE reference_id=$1', [req.params.referenceId]);
+    if (!row.rows.length) return res.status(404).json({ error: 'Donation not found.' });
+    const donation = row.rows[0];
+    if (donation.mode === 'demo' || donation.reference_id.startsWith('demo-')) {
+      return res.json({ status: donation.status || 'SUCCESSFUL', reference_id: donation.reference_id, demo: true });
+    }
+    const cfg = getConfig();
+    if (!cfg.configured) {
+      return res.json({ status: donation.status, reference_id: donation.reference_id });
+    }
+    const mtn = await getPaymentStatus(donation.reference_id);
+    const status = mtn.status || donation.status;
+    await pool.query('UPDATE donations SET status=$1 WHERE id=$2', [status, donation.id]);
+    res.json({ status, reference_id: donation.reference_id });
+  } catch (err) {
+    console.error('[donate public status]', err.message);
+    res.status(502).json({ error: err.message || 'Status check failed.' });
   }
 });
 
