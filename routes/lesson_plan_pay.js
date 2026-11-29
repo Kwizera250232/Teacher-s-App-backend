@@ -593,12 +593,23 @@ router.post('/admin/email', authenticateToken, requireRole('admin'), async (req,
       </div></body></html>`;
     const text = `${message}\n\n— UClass (one-way notification, please do not reply)`;
 
-    let sent = 0, failed = 0;
-    for (const t of rows) {
-      const r = await sendMail({ to: t.email, subject, text, html });
-      if (r.sent) sent++; else failed++;
-    }
-    res.json({ sent, failed, total: rows.length });
+    // Respond instantly — send in background batches so the UI doesn't wait.
+    const total = rows.length;
+    res.json({ queued: total, total, background: true });
+
+    (async () => {
+      let sent = 0, failed = 0;
+      const BATCH = 8;
+      for (let i = 0; i < rows.length; i += BATCH) {
+        const results = await Promise.allSettled(
+          rows.slice(i, i + BATCH).map(t => sendMail({ to: t.email, subject, text, html }))
+        );
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value.sent) sent++; else failed++;
+        }
+      }
+      console.log(`[admin email] done: ${sent} sent, ${failed} failed, ${total} total`);
+    })().catch(e => console.error('[admin email bg]', e.message));
   } catch (err) {
     console.error('[lesson plan admin email]', err.message);
     res.status(500).json({ error: 'Could not send emails.' });
