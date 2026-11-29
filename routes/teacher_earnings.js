@@ -1,7 +1,7 @@
 const express = require('express');
 const pool = require('../db');
 const { authenticateToken, requireRole } = require('../middleware/auth');
-const { getDisbursementConfig, transfer, getTransferStatus, normalizePhone } = require('../lib/mtnMomo');
+const { getDisbursementConfig, transfer, getTransferStatus, getDisbursementBalance, normalizePhone } = require('../lib/mtnMomo');
 const { ensureClassPaymentsSchema } = require('../lib/classPaymentsSchema');
 
 const router = express.Router();
@@ -125,13 +125,40 @@ router.post('/withdraw', authenticateToken, requireRole('teacher', 'head_teacher
     const cfg = getDisbursementConfig();
     let referenceId, status;
 
+    const UNAVAILABLE = 'Withdrawals are temporarily unavailable. Your balance is safe and nothing was deducted - please try again later or contact UClass support.';
     if (cfg.configured) {
+      // Don't promise money MTN can't pay: check the payout wallet first.
+      const walletBalance = await getDisbursementBalance().catch((e) => {
+        console.error('[withdraw] balance check', e.message);
+        return null;
+      });
+      if (walletBalance != null && walletBalance < amount) {
+        console.error(`[withdraw] payout wallet short: has ${walletBalance} RWF, teacher ${req.user.id} requested ${amount} RWF`);
+        return res.status(503).json({ error: UNAVAILABLE });
+      }
       const result = await transfer({
         phone, amount,
         payeeNote: 'UClass teacher earnings withdrawal',
       });
       referenceId = result.referenceId;
       status = result.status;
+      // MTN accepts the request first and decides a moment later - wait briefly for the real outcome.
+      for (let i = 0; i < 4 && status === 'PENDING'; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const mtn = await getTransferStatus(referenceId).catch(() => null);
+        if (mtn && mtn.status) {
+          status = mtn.status;
+          if (status === 'FAILED') console.error('[withdraw] MTN failed', referenceId, mtn.reason);
+        }
+      }
+      if (status === 'FAILED' || status === 'REJECTED') {
+        await pool.query(
+          `INSERT INTO teacher_withdrawals (teacher_id, phone, amount, reference_id, status)
+           VALUES ($1,$2,$3,$4,$5)`,
+          [req.user.id, phone, amount, referenceId, status]
+        );
+        return res.status(502).json({ error: UNAVAILABLE, reference_id: referenceId, status });
+      }
     } else {
       referenceId = `demo-wd-${Date.now()}`;
       status = 'PENDING'; // demo: stays pending until checked
@@ -148,9 +175,11 @@ router.post('/withdraw', authenticateToken, requireRole('teacher', 'head_teacher
       amount,
       status,
       demo: !cfg.configured,
-      message: cfg.configured
-        ? 'Withdrawal sent to MTN — money will arrive on your MoMo shortly.'
-        : 'Demo mode: withdrawal recorded (configure MTN disbursement keys for real transfers).',
+      message: !cfg.configured
+        ? 'Demo mode: withdrawal recorded (configure MTN disbursement keys for real transfers).'
+        : status === 'SUCCESSFUL'
+          ? 'Withdrawal completed — the money has been sent to your MoMo.'
+          : 'Withdrawal sent to MTN and still being processed. Check the status in your withdrawals list.',
     });
   } catch (err) {
     console.error('[withdraw]', err.message);
