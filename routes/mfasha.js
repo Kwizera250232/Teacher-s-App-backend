@@ -724,8 +724,8 @@ router.get('/image', ...staffOnly, async (req, res) => {
 
 // ── admin analytics: who uses Mfasha and how ──
 // ── Read student names from a photo of a class list ──────────────────────
-// Best reader first; each attempt is time-limited so a busy model falls through quickly.
-const GEMINI_VISION_MODELS = ['gemini-flash-latest', 'gemini-3-flash-preview', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
+// Fastest readers first (about 1s); each attempt is time-limited so a busy model falls through quickly.
+const GEMINI_VISION_MODELS = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
 const NAMES_PROMPT = `This is a photo of a class list of students.
 Copy the full name of EVERY student exactly as it is written, in the same order as on the list.
 Rules:
@@ -743,7 +743,7 @@ async function readNamesFromImage(buffer, mimeType) {
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
         method: 'POST',
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(12000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ parts: [{ text: NAMES_PROMPT }, { inline_data: { mime_type: mimeType, data: buffer.toString('base64') } }] }],
