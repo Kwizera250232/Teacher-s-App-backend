@@ -52,6 +52,58 @@ router.get('/moments/:token', async (req, res) => {
   }
 });
 
+// GET /api/public/teachers/:id — shareable public teacher profile (no login).
+// Safe fields only: no email, phone, or private data.
+router.get('/teachers/:id', async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id) return res.status(400).json({ error: 'Invalid profile.' });
+  try {
+    const r = await pool.query(
+      `SELECT u.id, u.name, u.role, u.avatar_url, u.district, u.sector, u.created_at,
+              s.name AS school_name, u.school_name_text,
+              ap.bio, ap.current_occupation, ap.personal_motto, ap.skills, ap.favorite_subject
+       FROM users u
+       LEFT JOIN schools s ON s.id = u.school_id
+       LEFT JOIN alumni_profiles ap ON ap.user_id = u.id
+       WHERE u.id = $1 AND u.role IN ('teacher','head_teacher')`,
+      [id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: 'Teacher not found.' });
+    const p = r.rows[0];
+    const [classes, students, quizzes, articles] = await Promise.all([
+      pool.query('SELECT COUNT(*) FROM classes WHERE teacher_id=$1', [id]),
+      pool.query('SELECT COUNT(DISTINCT cm.student_id) FROM class_members cm JOIN classes c ON c.id=cm.class_id WHERE c.teacher_id=$1', [id]),
+      pool.query('SELECT COUNT(*) FROM quizzes q JOIN classes c ON c.id=q.class_id WHERE c.teacher_id=$1', [id]),
+      pool.query("SELECT COUNT(*) FROM alumni_compositions WHERE author_id=$1 AND status='published'", [id]).catch(() => ({ rows: [{ count: 0 }] })),
+    ]);
+    res.set('Cache-Control', 'public, max-age=120');
+    res.json({
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      avatar_url: p.avatar_url,
+      district: p.district,
+      sector: p.sector,
+      school_name: p.school_name || p.school_name_text || null,
+      bio: p.bio,
+      current_occupation: p.current_occupation,
+      personal_motto: p.personal_motto,
+      skills: p.skills || [],
+      favorite_subject: p.favorite_subject,
+      member_since: p.created_at,
+      stats: {
+        classes: parseInt(classes.rows[0].count, 10),
+        students: parseInt(students.rows[0].count, 10),
+        quizzes: parseInt(quizzes.rows[0].count, 10),
+        articles: parseInt(articles.rows[0].count, 10),
+      },
+    });
+  } catch (err) {
+    console.error('[public/teachers]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 // GET /api/public/stats — live platform counters for the landing page
 // (teachers, students, app installs). Counts only — no personal data.
 router.get('/stats', async (req, res) => {
