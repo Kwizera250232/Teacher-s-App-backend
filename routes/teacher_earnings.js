@@ -214,4 +214,49 @@ router.get('/withdraw-status/:referenceId', authenticateToken, requireRole('teac
   }
 });
 
+// ── GET /admin/earnings — every teacher earning from students, with balances ──
+router.get('/admin/earnings', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    await ensureClassPaymentsSchema();
+    const rows = (await pool.query(
+      `SELECT u.id AS teacher_id, u.name, u.email,
+              p.collected, p.payments, p.students, p.last_paid_at,
+              COALESCE(w.withdrawn, 0) AS withdrawn
+       FROM users u
+       JOIN (
+         SELECT c.teacher_id, SUM(cp.amount)::int AS collected, COUNT(*)::int AS payments,
+                COUNT(DISTINCT cp.student_id)::int AS students, MAX(cp.paid_at) AS last_paid_at
+         FROM class_payments cp JOIN classes c ON c.id = cp.class_id
+         WHERE cp.status = 'SUCCESSFUL'
+         GROUP BY c.teacher_id
+       ) p ON p.teacher_id = u.id
+       LEFT JOIN (
+         SELECT teacher_id, SUM(amount)::int AS withdrawn
+         FROM teacher_withdrawals WHERE status IN ('PENDING','SUCCESSFUL')
+         GROUP BY teacher_id
+       ) w ON w.teacher_id = u.id
+       ORDER BY p.collected DESC`
+    )).rows;
+    const teachers = rows.map((r) => {
+      const share = Math.floor(r.collected * TEACHER_SHARE_PCT / 100);
+      return { ...r, teacher_share: share, platform_fee: r.collected - share, available: Math.max(0, share - r.withdrawn) };
+    });
+    const sum = (k) => teachers.reduce((a, t) => a + t[k], 0);
+    const cfg = getDisbursementConfig();
+    const payoutWallet = cfg.configured ? await getDisbursementBalance().catch(() => null) : null;
+    res.json({
+      teacher_share_pct: TEACHER_SHARE_PCT,
+      teachers,
+      totals: {
+        collected: sum('collected'), teacher_share: sum('teacher_share'), platform_fee: sum('platform_fee'),
+        withdrawn: sum('withdrawn'), available: sum('available'),
+      },
+      payout_wallet_balance: payoutWallet,
+    });
+  } catch (err) {
+    console.error('[admin earnings]', err.message);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 module.exports = router;
