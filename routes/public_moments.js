@@ -65,7 +65,7 @@ router.get('/teachers/:id', async (req, res) => {
        FROM users u
        LEFT JOIN schools s ON s.id = u.school_id
        LEFT JOIN alumni_profiles ap ON ap.user_id = u.id
-       WHERE u.id = $1 AND u.role IN ('teacher','head_teacher')`,
+       WHERE u.id = $1 AND u.role IN ('teacher','head_teacher','alumni')`,
       [id]
     );
     if (!r.rows.length) return res.status(404).json({ error: 'Teacher not found.' });
