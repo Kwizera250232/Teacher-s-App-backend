@@ -723,6 +723,57 @@ router.get('/image', ...staffOnly, async (req, res) => {
 });
 
 // ── admin analytics: who uses Mfasha and how ──
+// ── Read student names from a photo of a class list ──────────────────────
+const GEMINI_VISION_MODELS = ['gemini-flash-latest', 'gemini-2.5-flash'];
+const NAMES_PROMPT = `This is a photo of a class list of students.
+Copy the full name of EVERY student exactly as it is written, in the same order as on the list.
+Rules:
+- Do not skip anyone, do not add anyone, do not merge or split students.
+- Keep the spelling and the order of the names exactly as written. Do not correct or translate anything.
+- Copy only the names. Leave out row numbers, marks, sex, dates, signatures, column headings and titles.
+- If part of a name is hard to read, write your best reading of it followed by " (?)".
+Return JSON only: {"names": ["FULL NAME 1", "FULL NAME 2"]}. If there are no names in the photo return {"names": []}.`;
+
+async function readNamesFromImage(buffer, mimeType) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error('AI photo reading is not configured (GEMINI_API_KEY missing).');
+  let lastErr;
+  for (const model of GEMINI_VISION_MODELS) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: NAMES_PROMPT }, { inline_data: { mime_type: mimeType, data: buffer.toString('base64') } }] }],
+          generationConfig: { temperature: 0, maxOutputTokens: 16384, responseMimeType: 'application/json' },
+        }),
+      });
+      if (!r.ok) throw new Error(`AI error ${r.status}: ${(await r.text()).slice(0, 200)}`);
+      const d = await r.json();
+      const text = (d.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+      const parsed = parseJson(text);
+      if (!parsed || !Array.isArray(parsed.names)) throw new Error('AI error 500: unreadable answer');
+      return parsed.names.map((n) => String(n || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    } catch (e) {
+      lastErr = e;
+      console.warn(`[mfasha] ${model} could not read the list (${e.message.slice(0, 100)})`);
+    }
+  }
+  throw lastErr;
+}
+
+router.post('/read-names', authenticateToken, requireRole('teacher', 'head_teacher', 'admin'), upload.single('image'), async (req, res) => {
+  try {
+    if (!req.file || !/^image\//.test(req.file.mimetype)) return res.status(400).json({ error: 'Please send a photo of the list.' });
+    const names = await readNamesFromImage(req.file.buffer, req.file.mimetype);
+    track(req, 'read_names');
+    res.json({ names });
+  } catch (err) {
+    console.error('[mfasha read-names]', err.message);
+    res.status(502).json({ error: 'Could not read the names from this photo. Try a clearer, closer photo.' });
+  }
+});
+
 router.get('/admin/usage', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
     const [totals, byKind, teachers, kinds, daily] = await Promise.all([
