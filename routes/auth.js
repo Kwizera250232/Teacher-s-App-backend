@@ -891,6 +891,20 @@ router.post('/register', authLimiter, async (req, res) => {
       }
     }
 
+    if (isStaffRole) {
+      try {
+        const { sendTeacherWelcomeEmail } = require('../lib/teacherWelcomeEmail');
+        const mailed = await sendTeacherWelcomeEmail({
+          to: forwardTo || email,
+          name: user.name,
+          role,
+        });
+        audit('teacher_welcome_email', { email, role, sent: mailed.sent });
+      } catch (mailErr) {
+        console.error('[register welcome-email]', mailErr.message);
+      }
+    }
+
     const emailCapabilities =
       role === 'guest'
         ? schoolEmailCapabilities('personal')
