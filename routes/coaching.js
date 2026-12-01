@@ -596,6 +596,63 @@ router.get('/:classId/coaching-sessions/:sessionId/results', authenticateToken, 
   }
 });
 
+// GET /coaching-sessions/:sessionId/live-quiz — live standings for the linked quiz:
+// who's in the room, who's submitted, scores, and the animated top-5.
+router.get('/:classId/coaching-sessions/:sessionId/live-quiz', authenticateToken, async (req, res) => {
+  const classId = parseInt(req.params.classId, 10);
+  const sessionId = parseInt(req.params.sessionId, 10);
+  try {
+    const ok = await userCanAccessSession(req.user, classId, sessionId);
+    if (!ok) return res.status(403).json({ error: 'Forbidden.' });
+
+    const session = await pool.query('SELECT quiz_id FROM coaching_sessions WHERE id = $1 AND class_id = $2', [sessionId, classId]);
+    if (session.rows.length === 0) return res.status(404).json({ error: 'Session not found.' });
+    const quizId = session.rows[0].quiz_id;
+    if (!quizId) return res.json({ quiz_id: null, in_room: [], submitted: [], top5: [] });
+
+    const inRoom = await pool.query(
+      `SELECT csp.student_id, u.name
+       FROM coaching_session_participants csp
+       JOIN users u ON u.id = csp.student_id
+       WHERE csp.session_id = $1 AND csp.joined_at IS NOT NULL AND csp.left_at IS NULL`,
+      [sessionId]
+    );
+
+    const attempts = await pool.query(
+      `SELECT qa.student_id, u.name, qa.score, qa.total, qa.created_at
+       FROM quiz_attempts qa
+       JOIN users u ON u.id = qa.student_id
+       WHERE qa.quiz_id = $1 AND COALESCE(qa.is_guest, FALSE) = FALSE`,
+      [quizId]
+    );
+
+    const submitted = attempts.rows.map((a) => ({
+      student_id: a.student_id,
+      name: a.name,
+      score: a.score,
+      total: a.total,
+      pct: a.total > 0 ? Math.round((a.score / a.total) * 1000) / 10 : 0,
+      submitted_at: a.created_at,
+    }));
+
+    const top5 = [...submitted]
+      .sort((a, b) => b.pct - a.pct || new Date(a.submitted_at) - new Date(b.submitted_at))
+      .slice(0, 5);
+
+    const submittedIds = new Set(submitted.map((s) => s.student_id));
+    res.json({
+      quiz_id: quizId,
+      in_room: inRoom.rows.map((r) => ({ student_id: r.student_id, name: r.name, submitted: submittedIds.has(r.student_id) })),
+      submitted_count: submitted.length,
+      room_count: inRoom.rows.length,
+      top5,
+    });
+  } catch (err) {
+    console.error('[coaching] live-quiz error:', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 // POST /coaching-sessions/:sessionId/save-results — save results
 // Only saves to quiz_attempts if count_toward_official is true (with attempt_source='coaching')
 // Otherwise results stay in coaching_session_answers only (practice, not official grades)
