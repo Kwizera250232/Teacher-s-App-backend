@@ -48,6 +48,52 @@ async function teacherManagesClass(userId, classId, role) {
   return r.rows.length > 0;
 }
 
+// ── GET premium/mine — student's premium overview across their paid classes ──
+router.get('/premium/mine', authenticateToken, requireRole('student'), async (req, res) => {
+  try {
+    await ensureClassPaymentsSchema();
+    const rows = (await pool.query(
+      `SELECT c.id AS class_id, c.name AS class_name, c.subject, u.name AS teacher_name,
+              s.amount_rwf, s.duration_days,
+              p.expires_at, p.paid_at, p.amount AS paid_amount
+       FROM class_members cm
+       JOIN classes c ON c.id = cm.class_id
+       JOIN users u ON u.id = c.teacher_id
+       JOIN class_payment_settings s ON s.class_id = c.id AND s.enabled = TRUE AND s.amount_rwf > 0
+       LEFT JOIN LATERAL (
+         SELECT expires_at, paid_at, amount FROM class_payments
+         WHERE class_id = c.id AND student_id = cm.student_id AND status = 'SUCCESSFUL'
+         ORDER BY expires_at DESC LIMIT 1
+       ) p ON TRUE
+       WHERE cm.student_id = $1
+       ORDER BY c.name`,
+      [req.user.id]
+    )).rows;
+    const items = rows.map((r) => {
+      const active = r.expires_at && new Date(r.expires_at) > new Date();
+      return {
+        class_id: r.class_id,
+        class_name: r.class_name,
+        subject: r.subject,
+        teacher_name: r.teacher_name,
+        amount_rwf: r.amount_rwf,
+        duration_days: r.duration_days || 30,
+        paid: Boolean(active),
+        expires_at: r.expires_at || null,
+        remaining_days: active ? Math.max(0, Math.ceil((new Date(r.expires_at) - Date.now()) / 86400000)) : 0,
+      };
+    });
+    res.json({
+      premium_classes: items,
+      has_premium: items.some((i) => i.paid),
+      benefits: CLASS_BENEFITS,
+    });
+  } catch (err) {
+    console.error('[premium/mine]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 // ── GET payment settings (any authenticated user — students see price on paywall) ──
 router.get('/:classId/payment-settings', authenticateToken, async (req, res) => {
   try {
@@ -140,13 +186,8 @@ router.post('/:classId/pay', authenticateToken, requireRole('student'), async (r
       return res.status(400).json({ error: 'This class is free — no payment needed.' });
     }
 
-    // Already has active access?
-    const active = (await pool.query(
-      `SELECT id FROM class_payments WHERE class_id=$1 AND student_id=$2 AND status='SUCCESSFUL' AND expires_at > NOW() LIMIT 1`,
-      [classId, req.user.id]
-    )).rows[0];
-    if (active) return res.json({ already_paid: true, message: 'You already have active access.' });
-
+    // Renewal allowed while still active — on SUCCESSFUL the expiry stacks on top
+    // of the remaining days (see pay-status), so paying early never loses days.
     const cfg = getConfig();
     const cls = (await pool.query('SELECT name FROM classes WHERE id=$1', [classId])).rows[0];
     let referenceId, status, mode;
