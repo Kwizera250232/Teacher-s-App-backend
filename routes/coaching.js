@@ -619,7 +619,8 @@ router.get('/:classId/coaching-sessions/:sessionId/live-quiz', authenticateToken
     );
 
     const attempts = await pool.query(
-      `SELECT qa.student_id, u.name, qa.score, qa.total, qa.created_at
+      `SELECT qa.student_id, u.name, qa.score, qa.total,
+              qa.attempted_at AS submitted_at
        FROM quiz_attempts qa
        JOIN users u ON u.id = qa.student_id
        WHERE qa.quiz_id = $1 AND COALESCE(qa.is_guest, FALSE) = FALSE`,
