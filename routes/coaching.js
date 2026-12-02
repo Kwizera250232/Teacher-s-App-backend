@@ -605,10 +605,14 @@ router.get('/:classId/coaching-sessions/:sessionId/live-quiz', authenticateToken
     const ok = await userCanAccessSession(req.user, classId, sessionId);
     if (!ok) return res.status(403).json({ error: 'Forbidden.' });
 
-    const session = await pool.query('SELECT quiz_id FROM coaching_sessions WHERE id = $1 AND class_id = $2', [sessionId, classId]);
+    const session = await pool.query('SELECT quiz_id, started_at, created_at FROM coaching_sessions WHERE id = $1 AND class_id = $2', [sessionId, classId]);
     if (session.rows.length === 0) return res.status(404).json({ error: 'Session not found.' });
     const quizId = session.rows[0].quiz_id;
     if (!quizId) return res.json({ quiz_id: null, in_room: [], submitted: [], top5: [] });
+
+    // Only count submissions made during THIS live session — attempts from
+    // before the session (or a previous session) must not pollute the board.
+    const sessionStart = session.rows[0].started_at || session.rows[0].created_at;
 
     const inRoom = await pool.query(
       `SELECT csp.student_id, u.name
@@ -623,8 +627,12 @@ router.get('/:classId/coaching-sessions/:sessionId/live-quiz', authenticateToken
               qa.attempted_at AS submitted_at
        FROM quiz_attempts qa
        JOIN users u ON u.id = qa.student_id
-       WHERE qa.quiz_id = $1 AND COALESCE(qa.is_guest, FALSE) = FALSE`,
-      [quizId]
+       WHERE qa.quiz_id = $1 AND COALESCE(qa.is_guest, FALSE) = FALSE
+         AND qa.attempted_at >= $2
+         AND qa.student_id IN (
+           SELECT student_id FROM coaching_session_participants WHERE session_id = $3
+         )`,
+      [quizId, sessionStart || new Date(0), sessionId]
     );
 
     const submitted = attempts.rows.map((a) => ({
