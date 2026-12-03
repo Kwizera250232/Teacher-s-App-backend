@@ -165,6 +165,7 @@ app.use('/api/classes', require('./routes/weekly_quiz_reports'));
 app.use('/api/classes', require('./routes/ai_quiz_generator'));
 app.use('/api/lesson-plan', require('./routes/lesson_plan_pay'));
 app.use('/api/teacher-notes', require('./routes/teacher_notes'));
+app.use('/api/feedback', require('./routes/feedback'));
 
 // Serve avatars
 app.use('/uploads/avatars', express.static(require('path').join(__dirname, 'uploads/avatars')));
