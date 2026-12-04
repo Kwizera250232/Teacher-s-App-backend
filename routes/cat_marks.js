@@ -1609,6 +1609,8 @@ pool.query(`
   CREATE UNIQUE INDEX IF NOT EXISTS exam_marks_unique ON exam_marks(class_id, student_id, subject, sheet_id);
   CREATE INDEX IF NOT EXISTS idx_exam_marks_class ON exam_marks(class_id);
   ALTER TABLE school_report_cards ADD COLUMN IF NOT EXISTS report_type TEXT NOT NULL DEFAULT 'end_term';
+  ALTER TABLE school_report_cards DROP CONSTRAINT IF EXISTS school_report_cards_pkey;
+  CREATE UNIQUE INDEX IF NOT EXISTS school_report_cards_school_type ON school_report_cards(school_id, report_type);
   CREATE TABLE IF NOT EXISTS submitted_reports (
     id SERIAL PRIMARY KEY,
     school_id INTEGER,
@@ -1647,16 +1649,33 @@ const DEFAULT_CARD_LAYOUT = {
   },
 };
 
-async function loadSchoolTemplate(schoolId, forType) {
-  if (!schoolId) return null;
-  const row = (await pool.query('SELECT * FROM school_report_cards WHERE school_id = $1', [schoolId])).rows[0];
+function rowToTemplate(row) {
   if (!row || (!row.front_image && !row.back_image)) return null;
-  // HT declares which report type the card is for — other types keep the UClass format.
-  if (forType && (row.report_type || 'end_term') !== forType) return null;
   return {
     front: row.front_image, back: row.back_image, report_type: row.report_type || 'end_term',
     layout: { front: { ...DEFAULT_CARD_LAYOUT.front, ...(row.layout?.front || {}) }, back: { ...DEFAULT_CARD_LAYOUT.back, ...(row.layout?.back || {}) } },
   };
+}
+
+// A school keeps one card design per report type (mid_term / end_term / yearly).
+// Term I/II/III end-term reports all use the same 'end_term' card — the term is data, not design.
+async function loadSchoolTemplate(schoolId, forType = 'end_term') {
+  if (!schoolId) return null;
+  const row = (await pool.query(
+    'SELECT * FROM school_report_cards WHERE school_id = $1 AND report_type = $2', [schoolId, forType]
+  )).rows[0];
+  return rowToTemplate(row);
+}
+
+async function loadAllSchoolTemplates(schoolId) {
+  const out = { mid_term: null, end_term: null, yearly: null };
+  if (!schoolId) return out;
+  const rows = (await pool.query('SELECT * FROM school_report_cards WHERE school_id = $1', [schoolId])).rows;
+  for (const r of rows) {
+    const t = rowToTemplate(r);
+    if (t) out[t.report_type] = t;
+  }
+  return out;
 }
 
 /** Exam score /100 per subject for one student (ACTIVE sheet). */
@@ -1941,13 +1960,14 @@ router.post('/report-card/template', authenticateToken, requireRole('head_teache
     const reportType = ['mid_term', 'end_term', 'yearly'].includes(req.body?.report_type) ? req.body.report_type : 'end_term';
     await pool.query(
       `INSERT INTO school_report_cards (school_id, front_image, back_image, uploaded_by, updated_at, report_type)
-       VALUES ($1, COALESCE($2, (SELECT front_image FROM school_report_cards WHERE school_id=$1)),
-                    COALESCE($3, (SELECT back_image FROM school_report_cards WHERE school_id=$1)), $4, NOW(), $5)
-       ON CONFLICT (school_id) DO UPDATE SET front_image=COALESCE($2, school_report_cards.front_image),
-                    back_image=COALESCE($3, school_report_cards.back_image), uploaded_by=$4, updated_at=NOW(), report_type=$5`,
+       VALUES ($1,$2,$3,$4,NOW(),$5)
+       ON CONFLICT (school_id, report_type) DO UPDATE SET
+                    front_image=COALESCE(EXCLUDED.front_image, school_report_cards.front_image),
+                    back_image=COALESCE(EXCLUDED.back_image, school_report_cards.back_image),
+                    uploaded_by=EXCLUDED.uploaded_by, updated_at=NOW()`,
       [schoolId, frontUrl, backUrl, req.user.id, reportType]
     );
-    const tpl = await loadSchoolTemplate(schoolId);
+    const tpl = await loadSchoolTemplate(schoolId, reportType);
     res.json({ ok: true, template: tpl });
   } catch (err) {
     console.error('[report-card upload]', err.message);
@@ -1962,6 +1982,7 @@ router.put('/report-card/template/layout', authenticateToken, requireRole('head_
     if (!schoolId) return res.status(400).json({ error: 'Link a school first.' });
     const layout = req.body?.layout;
     if (!layout || typeof layout !== 'object') return res.status(400).json({ error: 'layout is required.' });
+    const reportType = ['mid_term', 'end_term', 'yearly'].includes(req.body?.report_type) ? req.body.report_type : 'end_term';
     const clean = {};
     for (const page of ['front', 'back']) {
       if (!layout[page]) continue;
@@ -1973,9 +1994,9 @@ router.put('/report-card/template/layout', authenticateToken, requireRole('head_
       }
     }
     await pool.query(
-      `INSERT INTO school_report_cards (school_id, layout, uploaded_by, updated_at) VALUES ($1,$2,$3,NOW())
-       ON CONFLICT (school_id) DO UPDATE SET layout=$2, uploaded_by=$3, updated_at=NOW()`,
-      [schoolId, JSON.stringify(clean), req.user.id]
+      `INSERT INTO school_report_cards (school_id, layout, uploaded_by, updated_at, report_type) VALUES ($1,$2,$3,NOW(),$4)
+       ON CONFLICT (school_id, report_type) DO UPDATE SET layout=$2, uploaded_by=$3, updated_at=NOW()`,
+      [schoolId, JSON.stringify(clean), req.user.id, reportType]
     );
     res.json({ ok: true });
   } catch (err) {
@@ -1989,8 +2010,8 @@ router.get('/report-card/template', authenticateToken, requireRole('teacher', 'h
   try {
     let schoolId = req.user.school_id;
     if (!schoolId && req.query.class_id) schoolId = await schoolIdForClass(req.query.class_id);
-    const tpl = await loadSchoolTemplate(schoolId);
-    res.json({ template: tpl, school_id: schoolId || null, defaults: DEFAULT_CARD_LAYOUT });
+    const templates = await loadAllSchoolTemplates(schoolId);
+    res.json({ templates, template: templates.end_term, school_id: schoolId || null, defaults: DEFAULT_CARD_LAYOUT });
   } catch (err) {
     console.error('[report-card get]', err.message);
     res.status(500).json({ error: 'Could not load the report card.' });
@@ -2624,7 +2645,7 @@ router.get('/:classId/yearly-report/prefill', authenticateToken, requireRole('te
     if (!manage?.ok) return res.status(403).json({ error: 'Not your class.' });
     const settings = await loadSettings(classId);
     const sheets = (await termSheets(classId)).slice(-3);
-    const tpl = await loadSchoolTemplate(await schoolIdForClass(classId));
+    const tpl = await loadSchoolTemplate(await schoolIdForClass(classId), 'yearly');
     const roster = (await pool.query(
       `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
     )).rows;
@@ -2656,7 +2677,8 @@ router.post('/:classId/yearly-report', authenticateToken, requireRole('teacher',
     const sheets = (await termSheets(classId)).slice(-3);
     const yearRows = await yearlySubjectRows(classId, studentId, sheets, settings.subjects);
     const { pos, size } = await yearlyPositions(classId, sheets, settings.subjects);
-    const template = await loadSchoolTemplate(await schoolIdForClass(classId), 'end_term');
+    const sid = await schoolIdForClass(classId);
+    const template = await loadSchoolTemplate(sid, 'yearly') || await loadSchoolTemplate(sid, 'end_term');
     const teacherName = (await pool.query('SELECT name FROM users WHERE id=$1', [req.user.id])).rows[0]?.name || '';
     const doc = buildYearlyHtml({
       student, teacherName, schoolName: settings.school_name, district: settings.district,
@@ -2691,7 +2713,8 @@ async function collectYearlyFiles(classId, body, user, req) {
   if (picked) roster = roster.filter((s) => picked.includes(s.id));
   if (!roster.length) return { error: 'No students selected.', status: 400 };
   const sheets = (await termSheets(classId)).slice(-3);
-  const template = await loadSchoolTemplate(await schoolIdForClass(classId), 'end_term');
+  const sid = await schoolIdForClass(classId);
+  const template = await loadSchoolTemplate(sid, 'yearly') || await loadSchoolTemplate(sid, 'end_term');
   const { pos, size } = await yearlyPositions(classId, sheets, settings.subjects);
   const teacherName = (await pool.query('SELECT name FROM users WHERE id=$1', [user.id])).rows[0]?.name || '';
   const apiBase = publicApiBase(req);
