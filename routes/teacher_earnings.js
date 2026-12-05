@@ -9,6 +9,15 @@ const router = express.Router();
 const TEACHER_SHARE_PCT = parseInt(process.env.TEACHER_SHARE_PCT || '70', 10);
 const WITHDRAW_MIN = parseInt(process.env.WITHDRAW_MIN || '2000', 10);
 
+let withdrawalColsEnsured = false;
+async function ensureWithdrawalColumns() {
+  if (withdrawalColsEnsured) return;
+  await pool.query(`ALTER TABLE teacher_withdrawals
+    ADD COLUMN IF NOT EXISTS account_name VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS security_code VARCHAR(60)`);
+  withdrawalColsEnsured = true;
+}
+
 // Re-check PENDING withdrawals with MTN so stale rows don't block balances.
 // Demo rows (no MTN keys) are marked FAILED so they never lock money.
 async function reconcilePendingWithdrawals(teacherId) {
@@ -74,7 +83,7 @@ router.get('/earnings', authenticateToken, requireRole('teacher', 'head_teacher'
       [req.user.id]
     )).rows;
     const withdrawals = (await pool.query(
-      `SELECT id, amount, phone, status, reference_id, created_at
+      `SELECT id, amount, phone, account_name, status, reference_id, created_at
        FROM teacher_withdrawals WHERE teacher_id=$1 ORDER BY created_at DESC LIMIT 20`,
       [req.user.id]
     )).rows;
@@ -95,9 +104,19 @@ router.get('/earnings', authenticateToken, requireRole('teacher', 'head_teacher'
 router.post('/withdraw', authenticateToken, requireRole('teacher', 'head_teacher', 'admin'), async (req, res) => {
   try {
     await ensureClassPaymentsSchema();
+    await ensureWithdrawalColumns();
     const phone = String(req.body.phone || '');
     if (!phone.trim()) return res.status(400).json({ error: 'MTN phone number is required.' });
     try { normalizePhone(phone); } catch (e) { return res.status(400).json({ error: e.message }); }
+
+    const accountName = String(req.body.accountName || '').trim();
+    if (accountName.length < 3 || accountName.length > 120) {
+      return res.status(400).json({ error: 'Enter the full name of the MoMo account owner.' });
+    }
+    const securityCode = String(req.body.securityCode || '').trim();
+    if (securityCode.length < 4 || securityCode.length > 60) {
+      return res.status(400).json({ error: 'Enter your security code (at least 4 characters).' });
+    }
 
     const summary = await earningsSummary(req.user.id);
     if (summary.available < WITHDRAW_MIN) {
@@ -153,9 +172,9 @@ router.post('/withdraw', authenticateToken, requireRole('teacher', 'head_teacher
       }
       if (status === 'FAILED' || status === 'REJECTED') {
         await pool.query(
-          `INSERT INTO teacher_withdrawals (teacher_id, phone, amount, reference_id, status)
-           VALUES ($1,$2,$3,$4,$5)`,
-          [req.user.id, phone, amount, referenceId, status]
+          `INSERT INTO teacher_withdrawals (teacher_id, phone, amount, reference_id, status, account_name, security_code)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [req.user.id, phone, amount, referenceId, status, accountName, securityCode]
         );
         return res.status(502).json({ error: UNAVAILABLE, reference_id: referenceId, status });
       }
@@ -165,9 +184,9 @@ router.post('/withdraw', authenticateToken, requireRole('teacher', 'head_teacher
     }
 
     await pool.query(
-      `INSERT INTO teacher_withdrawals (teacher_id, phone, amount, reference_id, status)
-       VALUES ($1,$2,$3,$4,$5)`,
-      [req.user.id, phone, amount, referenceId, status]
+      `INSERT INTO teacher_withdrawals (teacher_id, phone, amount, reference_id, status, account_name, security_code)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [req.user.id, phone, amount, referenceId, status, accountName, securityCode]
     );
 
     res.status(202).json({
