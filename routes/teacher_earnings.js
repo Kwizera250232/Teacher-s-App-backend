@@ -72,6 +72,7 @@ async function earningsSummary(teacherId) {
 router.get('/earnings', authenticateToken, requireRole('teacher', 'head_teacher', 'admin'), async (req, res) => {
   try {
     await ensureClassPaymentsSchema();
+    await ensureWithdrawalColumns();
     const summary = await earningsSummary(req.user.id);
     const recent = (await pool.query(
       `SELECT p.id, p.amount, p.paid_at, u.name AS student_name, c.name AS class_name
