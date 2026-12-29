@@ -386,7 +386,7 @@ ok('card with printed MAX: its maxima, scale, totals and blanks drive the result
   };
   const en = { subject_name: 'English', out_of: 140, period: det(20, 70, 60) };
   const { x, T } = run([en, { subject_name: 'Creative Arts', out_of: 140, period: det(40, 80, 90) }]);
-  assert.deepStrictEqual(T[3], ['English', '80', '80', '160', '40 / 80', '56 / 80', '96 / 160', '60', 'E']);
+  assert.deepStrictEqual(T[3], ['English', '80', '80', '160', '40', '56', '96', '60', 'E']);
   assert.deepStrictEqual(T[5], ['TOTAL', '100', '100', '200', '60', '72', '132', '', '']);
   assert.deepStrictEqual(T[6].slice(7), ['66%', 'E']);
   assert.strictEqual(T[2][6], '..... / 40', 'conduct is not a subject');
