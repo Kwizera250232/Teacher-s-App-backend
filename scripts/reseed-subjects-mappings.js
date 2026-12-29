@@ -31,6 +31,17 @@ const { analyzeDocx } = require('../lib/docxTemplateAnalysis');
     await pool.query('UPDATE report_template_versions SET analysis=$2 WHERE id=$1', [v.id, JSON.stringify(analysis)]);
     await pool.query(`DELETE FROM report_template_mappings WHERE version_id=$1 AND context LIKE 'table:%'`, [v.id]);
 
+    // label cells inside tables ('AGGREGATE / AVERAGE', 'POSITION IN CLASS', …)
+    for (const sug of analysis.suggested_mappings || []) {
+      if (!/^table:\d+:row:\d+:cell:\d+$/.test(sug.context || '')) continue;
+      const confirmed = (sug.confidence || 0) >= 0.7 && !!sug.suggested_field;
+      await pool.query(
+        `INSERT INTO report_template_mappings (version_id, doc_field, uclass_field, confidence, confirmed, context, column_index)
+         VALUES ($1,$2,$3,$4,$5,$6,NULL) ON CONFLICT (version_id, doc_field) DO NOTHING`,
+        [v.id, sug.doc_field, sug.suggested_field || null, sug.confidence || 0, confirmed, sug.context]
+      );
+    }
+
     const st = analysis.subjects_table;
     if (!st) {
       console.log(`v${v.id} (${v.report_type}): analysis updated, no subjects table detected`);
