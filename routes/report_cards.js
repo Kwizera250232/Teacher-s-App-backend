@@ -173,11 +173,13 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
     if (req.body.division && !level) return res.status(400).json({ error: 'Level must be nursery, primary or secondary.' });
     const name = String(req.body.name || front.originalname.replace(/\.docx$/i, '')).slice(0, 200);
 
-    let buf = fs.readFileSync(front.path);
+    const frontBuf = fs.readFileSync(front.path);
+    const backBuf = back ? fs.readFileSync(back.path) : null;
+    let buf = frontBuf;
     let fileName = front.originalname;
-    if (back) {
+    if (backBuf) {
       try {
-        buf = mergeDocxPages(buf, fs.readFileSync(back.path));
+        buf = mergeDocxPages(frontBuf, backBuf);
         fileName = `${front.originalname} + ${back.originalname}`;
       } catch (_) { /* keep front only */ }
       try { fs.unlinkSync(back.path); } catch (_) {}
@@ -199,11 +201,19 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
     const dest = path.join(dir, 'v1.docx');
     fs.renameSync(front.path, dest);
     fs.writeFileSync(dest, buf);
+    // keep the uploaded files byte-for-byte for "download original"
+    let frontPath = null, backPath = null;
+    if (backBuf) {
+      frontPath = path.join(dir, 'v1-front.docx');
+      backPath = path.join(dir, 'v1-back.docx');
+      fs.writeFileSync(frontPath, frontBuf);
+      fs.writeFileSync(backPath, backBuf);
+    }
 
     const insV = await pool.query(
-      `INSERT INTO report_template_versions (template_id, version, file_path, file_name, file_size, analysis, uploaded_by, is_active)
-       VALUES ($1,1,$2,$3,$4,$5,$6,TRUE) RETURNING *`,
-      [template.id, dest, fileName, buf.length, JSON.stringify(analysis), req.user.id]
+      `INSERT INTO report_template_versions (template_id, version, file_path, file_name, file_size, analysis, uploaded_by, is_active, front_path, back_path)
+       VALUES ($1,1,$2,$3,$4,$5,$6,TRUE,$7,$8) RETURNING *`,
+      [template.id, dest, fileName, buf.length, JSON.stringify(analysis), req.user.id, frontPath, backPath]
     );
     await seedMappings(insV.rows[0].id, analysis);
     await auditLog({ schoolId, userId: req.user.id, action: 'template_uploaded', entity: 'report_card_templates', entityId: template.id, meta: { name, report_type: reportType } });
@@ -247,7 +257,7 @@ router.get('/templates/:id', authenticateToken, requireRole(...STAFF), async (re
       return res.status(403).json({ error: 'Template belongs to another school.' });
     }
     const versions = (await pool.query(
-      'SELECT id, version, file_name, file_size, is_active, created_at, analysis FROM report_template_versions WHERE template_id = $1 ORDER BY version DESC',
+      'SELECT id, version, file_name, file_size, is_active, created_at, analysis, (back_path IS NOT NULL) AS has_back FROM report_template_versions WHERE template_id = $1 ORDER BY version DESC',
       [template.id]
     )).rows.map((v) => ({ ...v, analysis: v.analysis ? { warnings: v.analysis.warnings, placeholders: v.analysis.placeholders, loops: v.analysis.loops, tables: (v.analysis.tables || []).length } : null }));
     res.json({ template, versions });
@@ -266,11 +276,13 @@ router.post('/templates/:id/versions', authenticateToken, requireRole('head_teac
     const front = req.files?.file?.[0];
     const back = req.files?.file_back?.[0] || null;
     if (!front) return res.status(400).json({ error: 'A front-page .docx file is required.' });
-    let buf = fs.readFileSync(front.path);
+    const frontBuf = fs.readFileSync(front.path);
+    const backBuf = back ? fs.readFileSync(back.path) : null;
+    let buf = frontBuf;
     let fileName = front.originalname;
-    if (back) {
+    if (backBuf) {
       try {
-        buf = mergeDocxPages(buf, fs.readFileSync(back.path));
+        buf = mergeDocxPages(frontBuf, backBuf);
         fileName = `${front.originalname} + ${back.originalname}`;
       } catch (_) { /* keep front only */ }
       try { fs.unlinkSync(back.path); } catch (_) {}
@@ -283,10 +295,17 @@ router.post('/templates/:id/versions', authenticateToken, requireRole('head_teac
     const dest = path.join(dir, `v${nextV}.docx`);
     fs.renameSync(front.path, dest);
     fs.writeFileSync(dest, buf);
+    let frontPath = null, backPath = null;
+    if (backBuf) {
+      frontPath = path.join(dir, `v${nextV}-front.docx`);
+      backPath = path.join(dir, `v${nextV}-back.docx`);
+      fs.writeFileSync(frontPath, frontBuf);
+      fs.writeFileSync(backPath, backBuf);
+    }
     const insV = await pool.query(
-      `INSERT INTO report_template_versions (template_id, version, file_path, file_name, file_size, analysis, uploaded_by, is_active)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,FALSE) RETURNING *`,
-      [template.id, nextV, dest, fileName, buf.length, JSON.stringify(analysis), req.user.id]
+      `INSERT INTO report_template_versions (template_id, version, file_path, file_name, file_size, analysis, uploaded_by, is_active, front_path, back_path)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,FALSE,$8,$9) RETURNING *`,
+      [template.id, nextV, dest, fileName, buf.length, JSON.stringify(analysis), req.user.id, frontPath, backPath]
     );
     await seedMappings(insV.rows[0].id, analysis);
     await auditLog({ schoolId: template.school_id, userId: req.user.id, action: 'template_version_uploaded', entity: 'report_template_versions', entityId: insV.rows[0].id, meta: { template_id: template.id, version: nextV } });
@@ -354,11 +373,15 @@ router.get('/templates/:id/versions/:vid/download', authenticateToken, requireRo
     if (!template || !version) return res.status(404).json({ error: 'Template version not found.' });
     const schoolId = await userSchool(req, res);
     if (template.school_id !== schoolId && req.user.role !== 'admin') return res.status(403).json({ error: 'Not allowed.' });
-    const buf = versionBuffer(version);
-    if (!buf) return res.status(404).json({ error: 'File missing on disk.' });
+    // part=front|back serves the byte-for-byte uploaded original; default = front original
+    const part = String(req.query.part || 'front');
+    const p = part === 'back' ? version.back_path : (version.front_path || version.file_path);
+    if (!p || !fs.existsSync(p)) return res.status(404).json({ error: part === 'back' ? 'No back page uploaded.' : 'File missing on disk.' });
+    const names = String(version.file_name || 'template.docx').split(' + ');
+    const outName = part === 'back' && names[1] ? names[1] : names[0];
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName(version.file_name || 'template.docx')}"`);
-    res.send(buf);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName(outName)}"`);
+    res.send(fs.readFileSync(p));
   } catch (e) {
     res.status(500).json({ error: 'Internal server error.' });
   }
@@ -582,6 +605,63 @@ router.get('/classes/:classId/roster', authenticateToken, requireRole(...STAFF),
   }
 });
 
+
+// Per-class report completion for a period: how far each teacher's class reports are done.
+router.get('/completion', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const classes = await manageableClasses(req.user);
+    if (!classes.length) return res.json({ rows: [] });
+    const periodId = parseInt(req.query.period_id, 10) || 0;
+    const ids = classes.map((c) => c.id);
+    const rows = (await pool.query(
+      `SELECT c.id AS class_id, c.name AS class_name, t.name AS teacher_name,
+        (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id) AS students_total,
+        (SELECT COUNT(*)::int FROM generated_report_cards g WHERE g.class_id = c.id AND g.period_id = $2) AS generated,
+        (SELECT COUNT(*)::int FROM generated_report_cards g WHERE g.class_id = c.id AND g.period_id = $2 AND g.status = 'published') AS published
+       FROM classes c LEFT JOIN users t ON t.id = c.teacher_id
+       WHERE c.id = ANY($1) ORDER BY t.name, c.name`, [ids, periodId]
+    )).rows;
+    res.json({ rows: rows.map((r) => ({ ...r, pct: r.students_total ? Math.round((100 * r.generated) / r.students_total) : 0 })) });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// Download all generated reports of one class for a period (zip)
+router.get('/reports/download.zip', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const classId = parseInt(req.query.class_id, 10);
+    const periodId = parseInt(req.query.period_id, 10);
+    if (!classId || !periodId) return res.status(400).json({ error: 'class_id and period_id are required.' });
+    const cls = (await pool.query(
+      'SELECT c.id, c.name, t.school_id FROM classes c JOIN users t ON t.id = c.teacher_id WHERE c.id = $1', [classId]
+    )).rows[0];
+    if (!cls) return res.status(404).json({ error: 'Class not found.' });
+    const schoolId = await userSchool(req, res);
+    const manage = await userCanManageClass(req.user, classId);
+    if (cls.school_id !== schoolId && !manage.ok && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Not allowed.' });
+    }
+    const format = req.query.format === 'pdf' ? 'pdf' : 'docx';
+    const reports = (await pool.query(
+      `SELECT g.*, u.name AS student_name FROM generated_report_cards g JOIN users u ON u.id = g.student_id
+       WHERE g.class_id = $1 AND g.period_id = $2 AND g.${format}_path IS NOT NULL ORDER BY u.name`, [classId, periodId]
+    )).rows;
+    if (!reports.length) return res.status(404).json({ error: `No ${format.toUpperCase()} reports for this class in this period.` });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName(cls.name)}-reports-${format}.zip"`);
+    const archive = archiver('zip', { zlib: { level: 6 } });
+    archive.on('error', () => res.end());
+    archive.pipe(res);
+    for (const r of reports) {
+      const p = r[`${format}_path`];
+      if (p && fs.existsSync(p)) archive.file(p, { name: `${safeFileName(r.student_name)}-${r.student_id}.${format}` });
+    }
+    archive.finalize();
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
 // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• COMMENTS / CONDUCT / ATTENDANCE â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/comments', authenticateToken, requireRole(...STAFF), async (req, res) => {
