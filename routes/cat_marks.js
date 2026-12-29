@@ -144,7 +144,7 @@ function loadReportFolder(token) {
   if (!fs.existsSync(dir)) return null;
   let meta = {};
   try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { /* ok */ }
-  const files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.doc')).sort();
+  const files = fs.readdirSync(dir).filter((f) => /\.(docx?|pdf)$/i.test(f)).sort();
   return { dir, meta, files };
 }
 
@@ -312,8 +312,10 @@ router.get('/report-folder/:token/:file', (req, res) => {
   const folder = loadReportFolder(req.params.token);
   if (!folder) return res.status(404).send('Folder expired.');
   const fname = path.basename(String(req.params.file || ''));
-  if (!fname.toLowerCase().endsWith('.doc') || !folder.files.includes(fname)) return res.status(404).send('File not found.');
-  res.setHeader('Content-Type', 'application/msword');
+  if (!/\.(docx?|pdf)$/i.test(fname) || !folder.files.includes(fname)) return res.status(404).send('File not found.');
+  res.setHeader('Content-Type', /\.docx$/i.test(fname)
+    ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    : /\.pdf$/i.test(fname) ? 'application/pdf' : 'application/msword');
   res.setHeader('Content-Disposition', `attachment; filename="${fname.replace(/"/g, '')}"`);
   fs.createReadStream(path.join(folder.dir, fname)).pipe(res);
 });

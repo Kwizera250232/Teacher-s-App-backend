@@ -451,4 +451,28 @@ ok('flat headers: end-term labels can never fall into the CAT column', () => {
   assert.strictEqual(c[2], 'maximum_marks');                        // 'OUT OF' is a denominator, never the obtained mark
 });
 
+ok('bottom rows: percentage, rank out of class size, and remarks are completed', () => {
+  const card = makeDocx(
+    '<w:tbl><w:tblPr/><w:tr>' + cell('SUBJECT') + span('MAXIMUM', 3) + span('TERM 1', 5) + '</w:tr>' +
+    row('', 'EU', 'ET', 'TOT', 'EU', 'ET', 'TOT', '%', 'GR') +
+    row('English', '80', '80', '160', '', '', '', '', '') +
+    row('TOTAL', '80', '80', '160', '', '', '', '', '') +
+    row('100%', '', '', '', '____', '', '', '___%', '') +
+    row('Rank', '____ out of ____', '', '', '', '', '', '', '') +
+    row('Remarks', '', '', '', '', '', '', '', '') + '</w:tbl>');
+  const { withCardGrades } = require('../lib/reportRender');
+  const cfg = withCardGrades(G.mergeConfig(null), card);
+  const det = (cat, exam, pct) => ({ cat, cat_out: 40, exam, exam_out: 100, total: cat + exam, max: 140, pct, grade: G.getGrade(pct, cfg) });
+  const a = analyzeDocx(card, 'm2.docx');
+  const { buffer } = generateReportDocx(card, [], a, {
+    current_term: 1, class_position: 35, class_size: 44, class_teacher_comment: 'Work harder',
+    subjects: [{ subject_name: 'English', out_of: 140, term1: det(20, 70, 60), period: det(20, 70, 60) }],
+  }, cfg);
+  const T = tableToMatrix(tableRanges(docText(buffer))[0].xml);
+  assert.deepStrictEqual(T[2].slice(0, 9), ['English', '80', '80', '160', '40', '56', '96', '60', T[2][8]]);
+  assert.strictEqual(T[4][7], '60%', 'percentage row gets the class totals %');
+  assert.strictEqual(T[5][1], '35 out of 44', 'rank is the position out of the class size');
+  assert.strictEqual(T[6][1], 'Work harder', 'remarks get the teacher comment');
+});
+
 console.log(`\n${pass} checks passed${process.exitCode ? ' — FAILURES above' : ''}`);
