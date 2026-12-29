@@ -124,6 +124,39 @@ ok('label line filled', () => {
   assert(xml.includes('Aline U.') && xml.includes('P6A'));
 });
 
+ok('named subject rows: fills only blank cells, never touches their text', () => {
+  const mk = (name, cat, tot) => `<w:tr>${cell(name)}${cell(cat)}${cell(tot)}</w:tr>`;
+  const tbl = `<w:tbl><w:tblPr/>${row('SUBJECT', 'CAT /50', 'TOTAL /100')}
+    ${mk('Mathematics', '', '')}${mk('English', 'their note', '')}${mk('Geography', '', '')}</w:tbl>`;
+  const spec = { tableIndex: 0, templateRow: 1, columns: { 0: 'subject_name', 1: 'marks_obtained', 2: 'total_marks' }, unmatched: [] };
+  const rows = [
+    { subject_name: 'Mathematics', marks_obtained: '41', total_marks: '82', percentage: '82', _pct: 82 },
+    { subject_name: 'English', marks_obtained: '35', total_marks: '70', percentage: '70', _pct: 70 },
+    { subject_name: 'SET', marks_obtained: '48', total_marks: '96', percentage: '96', _pct: 96 },
+  ];
+  const xml = fillSubjectTable(tbl, spec, rows);
+  // their subject names kept verbatim, no rows added/removed
+  assert.strictEqual((xml.match(/<w:tr>/g) || []).length, 4, 'row count unchanged');
+  assert(xml.includes('Mathematics') && xml.includes('English') && xml.includes('Geography'));
+  // denominator honouring: CAT /50 → 82% → 41; TOTAL /100 → 82
+  assert(xml.includes('>41<'), 'cat scaled to /50 denominator');
+  assert(xml.includes('>82<'), 'total scaled to /100 denominator');
+  // their written cell content preserved
+  assert(xml.includes('their note'), 'existing cell text never overwritten');
+  // English total blank filled (70), Geography (no data) left untouched, SET unmatched
+  assert(xml.includes('>70<'));
+  assert.deepStrictEqual(spec.unmatched, ['SET']);
+});
+
+ok('term columns fill per-subject term averages', () => {
+  const tbl = `<w:tbl><w:tblPr/>${row('SUBJECT', 'Term I', 'Term II', 'Term III')}
+    <w:tr>${cell('Mathematics')}${cell('')}${cell('')}${cell('')}</w:tr></w:tbl>`;
+  const spec = { tableIndex: 0, templateRow: 1, columns: { 0: 'subject_name', 1: 'term1_average', 2: 'term2_average', 3: 'term3_average' }, unmatched: [] };
+  const rows = [{ subject_name: 'Mathematics', term_scores: [80, 75, 88], term1_average: '80', term2_average: '75', term3_average: '88', _pct: 81 }];
+  const xml = fillSubjectTable(tbl, spec, rows);
+  assert(xml.includes('>80<') && xml.includes('>75<') && xml.includes('>88<'), 'each term in its own column');
+});
+
 console.log('— analysis —');
 const analysisBuf = makeDocx(
   p('{{school_name}}') +
