@@ -786,7 +786,7 @@ router.post('/generate', authenticateToken, requireRole(...STAFF), async (req, r
     const job = (await pool.query(
       `INSERT INTO report_card_jobs (school_id, period_id, template_version_id, class_ids, status, total, options, requested_by)
        VALUES ($1,$2,$3,$4,'queued',$5,$6,$7) RETURNING *`,
-      [schoolId, periodId, classIds, version.id, total, JSON.stringify({ student_ids: studentIds }), req.user.id]
+      [schoolId, periodId, version.id, classIds, total, JSON.stringify({ student_ids: studentIds }), req.user.id]
     )).rows[0];
     await auditLog({ schoolId, userId: req.user.id, action: 'job_created', entity: 'report_card_jobs', entityId: job.id, meta: { classIds, period: period.name, type: period.report_type } });
     setImmediate(() => runJob(job.id));
