@@ -212,6 +212,29 @@ ok('mergeDocxPages appends back page after page break', () => {
   assert.strictEqual(docText(same).includes('BACK'), false);
 });
 
+ok('embedImagePlaceholders swaps {{photo}} for an inline drawing', () => {
+  const { embedImagePlaceholders } = require('../lib/docxEngine');
+  const PizZip = require('pizzip');
+  // tiny 1x1 PNG
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const tmp = require('path').join(require('os').tmpdir(), `test-photo-${Date.now()}.png`);
+  require('fs').writeFileSync(tmp, png);
+  const buf = makeDocx(p('{{photo}}') + p('{{student_name}}'));
+  const out = embedImagePlaceholders(buf, [{ docField: 'photo', imagePath: tmp }]);
+  const z = new PizZip(out);
+  const xml = z.file('word/document.xml').asText();
+  assert(!xml.includes('{{photo}}'), 'photo token removed');
+  assert(xml.includes('<w:drawing>'), 'drawing inserted');
+  assert(xml.includes('r:embed="rId'), 'image rel referenced');
+  assert(z.file('word/media/uclass-img-1.png'), 'media part added');
+  assert(z.file('word/_rels/document.xml.rels').asText().includes('relationships/image'), 'rels entry added');
+  // still renders + Word-safe afterwards
+  const rendered = renderDocx(out, { student_name: 'Aline' });
+  const rx = docText(rendered);
+  assert(rx.includes('Aline') && rx.includes('<wp:docPr'), 'render keeps drawing, docPr present');
+  require('fs').unlinkSync(tmp);
+});
+
 console.log('— full pipeline —');
 ok('generateReportDocx end-to-end', () => {
   const data = {

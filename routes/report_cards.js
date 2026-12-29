@@ -877,6 +877,48 @@ async function runJob(jobId) {
   }
 }
 
+// Preview the school's real card for one student — resolves the template for
+// the class's level exactly like generation does. Teachers without a card get
+// a clear "ask your head teacher" message.
+router.post('/preview', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const classId = parseInt(req.body?.class_id, 10);
+    const studentId = parseInt(req.body?.student_id, 10);
+    const periodId = parseInt(req.body?.period_id, 10);
+    if (!classId || !studentId || !periodId) {
+      return res.status(400).json({ error: 'class_id, student_id and period_id are required.' });
+    }
+    const manage = await userCanManageClass(req.user, classId);
+    const schoolId = await userSchool(req, res);
+    const period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [periodId])).rows[0];
+    if (!period) return res.status(404).json({ error: 'Reporting period not found.' });
+    const periodSchool = period.school_id || schoolId;
+    if (!manage.ok && !(schoolId && periodSchool === schoolId) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Not your class.' });
+    }
+    const { levelKey } = await rd.subjectsForClass(classId);
+    const version = await resolveTemplateVersion(periodSchool, period.report_type, null, levelKey);
+    if (!version) {
+      return res.status(404).json({
+        error: `No ${period.report_type.replace('_', ' ')} report card has been uploaded for this class level yet — ask your head teacher to add it in Report Cards → Templates.`,
+      });
+    }
+    const buf = versionBuffer(version);
+    if (!buf) return res.status(404).json({ error: 'Report card file missing on the server.' });
+    const cfg = await rd.getGradingConfig(periodSchool);
+    const mappings = activeMappings(await loadMappings(version.id));
+    const { data } = await rd.buildReportData({ classId, studentId, period, gradingConfig: cfg });
+    const { buffer, warnings } = generateReportDocx(buf, mappings, version.analysis, data, cfg);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName(data.student_name)}-preview.docx"`);
+    res.setHeader('X-Report-Warnings', encodeURIComponent(JSON.stringify(warnings)));
+    res.send(buffer);
+  } catch (e) {
+    console.error('[report-cards preview]', e);
+    res.status(500).json({ error: e.message || 'Internal server error.' });
+  }
+});
+
 router.post('/generate', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
     const b = req.body || {};
