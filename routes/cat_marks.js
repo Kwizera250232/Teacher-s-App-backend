@@ -1261,7 +1261,7 @@ router.get('/:classId/midterm-report/prefill', authenticateToken, requireRole('t
       `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id
        WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
     )).rows;
-    res.json({ ...settings, scores: Object.values(scores), roster });
+    res.json({ ...settings, scores: Object.values(scores), roster, locked_terms: await lockedTermsFor(classId) });
   } catch (err) {
     console.error('[midterm prefill]', err.message);
     res.status(500).json({ error: 'Could not load report settings.' });
