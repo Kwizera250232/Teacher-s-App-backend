@@ -398,6 +398,16 @@ ok('card with printed MAX: its maxima, scale, totals and blanks drive the result
   assert.strictEqual(part[6][7], '____%');
 });
 
+ok('empty drawn cells are filled in place with the neighbour style; PDF grid follows cell widths', () => {
+  const { setCellText, syncTableGrids } = require('../lib/docxEngine');
+  const out = setCellText('<w:tc><w:tcPr></w:tcPr><w:p/></w:tc>', '5', { rPr: '<w:rPr><w:b/></w:rPr>', pPr: '<w:pPr><w:jc w:val="center"/></w:pPr>', vAlign: '<w:vAlign w:val="center"/>' });
+  assert.strictEqual((out.match(/<w:p[ >]/g) || []).length, 1);
+  assert(!/<w:p\/>/.test(out) && out.includes('<w:b/>') && out.includes('w:val="center"/></w:tcPr>'));
+  const c = (w) => `<w:tc><w:tcPr><w:tcW w:type="dxa" w:w="${w}"/></w:tcPr>${p('x')}</w:tc>`;
+  const t = syncTableGrids(`<w:tbl><w:tblGrid><w:gridCol w:w="50"/><w:gridCol w:w="50"/></w:tblGrid><w:tr>${c(80)}${c(20)}</w:tr></w:tbl>`);
+  assert(t.includes('<w:gridCol w:w="80"/><w:gridCol w:w="20"/>'));
+});
+
 ok('card subjects come from the uploaded card', () => {
   assert.deepStrictEqual(printedSubjects(termCard, analyzeDocx(termCard, 't.docx')), ['English', 'Social Studies & Religious Education']);
 });
