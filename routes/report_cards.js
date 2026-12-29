@@ -193,7 +193,7 @@ async function seedMappings(versionId, analysis) {
   const rows = [];
   for (const sug of analysis.suggested_mappings || []) {
     const confirmed = sug.confidence >= 0.9 && !!sug.suggested_field;
-    rows.push([versionId, sug.doc_field, sug.suggested_field || null, sug.confidence || 0, confirmed, sug.context || null]);
+    rows.push([versionId, sug.doc_field, sug.suggested_field || null, sug.confidence || 0, confirmed, sug.context || null, null]);
   }
   // subjects-table column mappings
   if (analysis.subjects_table) {
