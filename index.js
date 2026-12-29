@@ -166,6 +166,7 @@ app.use('/api/classes', require('./routes/ai_quiz_generator'));
 app.use('/api/lesson-plan', require('./routes/lesson_plan_pay'));
 app.use('/api/teacher-notes', require('./routes/teacher_notes'));
 app.use('/api/feedback', require('./routes/feedback'));
+app.use('/api/report-cards', require('./routes/report_cards'));
 
 // Serve avatars
 app.use('/uploads/avatars', express.static(require('path').join(__dirname, 'uploads/avatars')));
@@ -211,6 +212,7 @@ app.get('/api/health', (req, res) => {
       my_groups: true,
       student_achievements: true,
       alumni: true,
+      report_cards: true,
     },
   });
 });
@@ -283,6 +285,7 @@ app.listen(PORT, () => {
   require('./lib/achievementsSchema').ensureAchievementsSchema().catch((e) => console.error('[startup] achievements schema:', e.message));
   require('./lib/alumniSchema').ensureAlumniSchema(require('./db')).catch((e) => console.error('[startup] alumni schema:', e.message));
   require('./lib/classPaymentsSchema').ensureClassPaymentsSchema().catch((e) => console.error('[startup] class payments schema:', e.message));
+  require('./lib/reportCardSchema').ensureReportCardTables().catch((e) => console.error('[startup] report cards schema:', e.message));
   const pool = require('./db');
   const { migrateSchoolLoginDomains } = require('./lib/schoolDomain');
   migrateSchoolLoginDomains(pool).catch((e) => console.error('[startup] school login domains:', e.message));

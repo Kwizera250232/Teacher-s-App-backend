@@ -1,0 +1,201 @@
+/**
+ * Report-card engine smoke tests (no DB needed).
+ * Run: node scripts/test-report-cards.js
+ */
+const assert = require('assert');
+const PizZip = require('pizzip');
+const { renderDocx, fillSubjectTable, fillLabels, normalizeEachTags, tableRanges, tableToMatrix } = require('../lib/docxEngine');
+const { analyzeDocx } = require('../lib/docxTemplateAnalysis');
+const { generateReportDocx, buildRenderData } = require('../lib/reportGenerator');
+const G = require('../lib/gradingEngine');
+
+const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const p = (t) => `<w:p><w:r><w:t xml:space="preserve">${t}</w:t></w:r></w:p>`;
+const cell = (t) => `<w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">${t}</w:t></w:r></w:p></w:tc>`;
+const row = (...cells) => `<w:tr>${cells.map(cell).join('')}</w:tr>`;
+
+function makeDocx(bodyXml) {
+  const zip = new PizZip();
+  zip.file('[Content_Types].xml', `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
+  zip.file('_rels/.rels', `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W}"><w:body>${bodyXml}</w:body></w:document>`);
+  return zip.generate({ type: 'nodebuffer' });
+}
+
+function docText(buf) {
+  const zip = new PizZip(buf);
+  return zip.file('word/document.xml').asText();
+}
+
+let pass = 0;
+function ok(name, fn) {
+  try { fn(); pass++; console.log(`  ✓ ${name}`); }
+  catch (e) { console.error(`  ✗ ${name}: ${e.message}`); process.exitCode = 1; }
+}
+
+console.log('— placeholders —');
+ok('scalar placeholders filled', () => {
+  const buf = makeDocx(p('Report for {{student_name}} in {{class_name}} — {{academic_year}}'));
+  const out = renderDocx(buf, { student_name: 'Aline U.', class_name: 'S3A', academic_year: '2025-2026' });
+  const xml = docText(out);
+  assert(xml.includes('Aline U.') && xml.includes('S3A') && xml.includes('2025-2026'));
+});
+
+ok('unknown placeholder renders empty', () => {
+  const buf = makeDocx(p('X {{nonexistent_field}} Y'));
+  const out = renderDocx(buf, {});
+  const xml = docText(out);
+  assert(xml.includes('X  Y') || xml.includes('X') && !xml.includes('nonexistent_field'));
+});
+
+ok('subject loop repeats table row', () => {
+  // docxtemplater row loop: {#items} … {/items} inside the row's cells
+  const loopRow = `<w:tr><w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">{{#subjects}}{{subject_name}}</w:t></w:r></w:p></w:tc>${cell('{{marks_obtained}}')}<w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">{{grade}}{{/subjects}}</w:t></w:r></w:p></w:tc></w:tr>`;
+  const tbl = `<w:tbl><w:tblPr/>${row('Subject', 'Marks', 'Grade')}${loopRow}</w:tbl>`;
+  const buf = makeDocx(tbl);
+  const out = renderDocx(buf, {
+    subjects: [
+      { subject_name: 'Maths', marks_obtained: 82, grade: 'A' },
+      { subject_name: 'English', marks_obtained: 74, grade: 'B' },
+    ],
+  });
+  const xml = docText(out);
+  assert(xml.includes('Maths') && xml.includes('82') && xml.includes('English') && xml.includes('74'));
+  assert.strictEqual((xml.match(/<w:tr>/g) || []).length, 3); // header + 2 data rows
+});
+
+ok('{{#each subjects}} normalized across split runs', () => {
+  // simulate Word splitting the tags across runs; open in cell 1, close in cell 2
+  const tbl = `<w:tbl><w:tblPr/>${row('S', 'M')}<w:tr><w:tc><w:tcPr/><w:p><w:r><w:t>{{#ea</w:t></w:r><w:r><w:t>ch subjects}}{{subject_name}}</w:t></w:r></w:p></w:tc><w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">{{marks_obtained}}{{/ea</w:t></w:r><w:r><w:t>ch}}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`;
+  const buf = makeDocx(tbl);
+  const out = renderDocx(buf, { subjects: [{ subject_name: 'Kinyarwanda', marks_obtained: 90 }] });
+  const xml = docText(out);
+  assert(xml.includes('Kinyarwanda') && xml.includes('90'));
+});
+
+ok('line breaks preserved', () => {
+  const buf = makeDocx(p('{{class_teacher_comment}}'));
+  const out = renderDocx(buf, { class_teacher_comment: 'Line one\nLine two' });
+  assert(docText(out).includes('<w:br/>'));
+});
+
+console.log('— table fill —');
+ok('mapped subjects table cloned per subject', () => {
+  const tbl = `<w:tbl><w:tblPr/>${row('Subjects', 'CAT', 'EXAM', 'TOTAL', '%')}${row('', '', '', '', '')}</w:tbl>`;
+  const buf = makeDocx(tbl);
+  const spec = { tableIndex: 0, templateRow: 1, columns: { 0: 'subject_name', 1: 'marks_obtained', 2: 'exam_marks', 3: 'total_marks', 4: 'percentage' } };
+  const zip = new PizZip(buf);
+  const xml = zip.file('word/document.xml').asText();
+  const filled = fillSubjectTable(xml, spec, [
+    { subject_name: 'Maths', marks_obtained: '80', exam_marks: '70', total_marks: '75', percentage: '75' },
+    { subject_name: 'SRS', marks_obtained: '60', exam_marks: '66', total_marks: '63', percentage: '63' },
+    { subject_name: 'English', marks_obtained: '88', exam_marks: '90', total_marks: '89', percentage: '89' },
+  ]);
+  const matrix = tableToMatrix(tableRanges(filled)[0].xml);
+  assert.strictEqual(matrix.length, 4);
+  assert.strictEqual(matrix[1][0], 'Maths');
+  assert.strictEqual(matrix[3][2], '90');
+});
+
+console.log('— label fill —');
+ok('label line filled', () => {
+  const buf = makeDocx(p('Student Name: …………………………') + p('Class: ______'));
+  let xml = docText(buf);
+  xml = fillLabels(xml, [
+    { match: 'Student Name', label: 'Student Name', value: 'Aline U.' },
+    { match: 'Class', label: 'Class', value: 'P6A' },
+  ]);
+  assert(xml.includes('Aline U.') && xml.includes('P6A'));
+});
+
+console.log('— analysis —');
+const analysisBuf = makeDocx(
+  p('{{school_name}}') +
+  p('Student Name: …………………………') +
+  p('{{student_name}}') +
+  `<w:tbl><w:tblPr/>${row('Subjects', 'CAT /100', 'EXAM /100', 'TOTAL', 'GRADE')}${row('{{subject_name}}', '{{marks_obtained}}', '{{exam_marks}}', '{{total_marks}}', '{{grade}}')}</w:tbl>` +
+  p('{{class_teacher_comment}}')
+);
+ok('detects placeholders + subjects table + labels', () => {
+  const a = analyzeDocx(analysisBuf, 'tpl.docx');
+  assert(a.ok);
+  assert(a.placeholders.includes('student_name') && a.placeholders.includes('school_name'));
+  assert(a.subjects_table && a.subjects_table.table_index === 0);
+  assert(a.detected_fields.some((d) => d.doc_field === 'Student Name'));
+  assert(a.suggested_mappings.find((m) => m.doc_field === 'student_name')?.suggested_field === 'student_name');
+});
+
+ok('invalid file rejected', () => {
+  const a = analyzeDocx(Buffer.from('not a zip'), 'x.docx');
+  assert.strictEqual(a.ok, false);
+});
+
+console.log('— full pipeline —');
+ok('generateReportDocx end-to-end', () => {
+  const data = {
+    student_name: 'Aline U.', class_name: 'P6A', academic_year: '2025-2026',
+    school_name: 'Bright School',
+    subjects: [{ subject_name: 'Maths', marks_obtained: 80, exam_marks: 70, percentage: 75, total_marks: 75, grade: 'B', teacher_comment: 'Good' }],
+    class_teacher_comment: 'Hardworking.',
+  };
+  const mappings = [
+    { doc_field: 'student_name', uclass_field: 'student_name', confirmed: true, kind: 'placeholder' },
+  ];
+  const analysis = analyzeDocx(analysisBuf, 'tpl.docx');
+  const { buffer } = generateReportDocx(analysisBuf, mappings, analysis, data, G.mergeConfig(null));
+  const xml = docText(buffer);
+  assert(xml.includes('Bright School') && xml.includes('Aline U.') && xml.includes('Maths') && xml.includes('Hardworking.'));
+});
+
+ok('renderData aliasing ({{student}} → student_name)', () => {
+  const buf = makeDocx(p('Name: {{student}}'));
+  const data = { student_name: 'Mutoni J.', subjects: [] };
+  const mappings = [{ doc_field: 'student', uclass_field: 'student_name', confirmed: true, kind: 'placeholder' }];
+  const { buffer } = generateReportDocx(buf, mappings, { placeholders: ['student'] }, data, G.mergeConfig(null));
+  assert(docText(buffer).includes('Mutoni J.'));
+});
+
+console.log('— grading engine —');
+ok('grade boundaries', () => {
+  const cfg = G.mergeConfig(null);
+  assert.strictEqual(G.getGrade(80, cfg), 'A');
+  assert.strictEqual(G.getGrade(65, cfg), 'B');
+  assert.strictEqual(G.getGrade(50, cfg), 'C');
+  assert.strictEqual(G.getGrade(39.9, cfg), 'E');
+  const custom = G.mergeConfig({ grades: [{ grade: 'D1', min: 90 }, { grade: 'D2', min: 80 }] });
+  assert.strictEqual(G.getGrade(85, custom), 'D2');
+  assert.strictEqual(G.getGrade(95, custom), 'D1');
+});
+
+ok('weighted cat/exam + missing not zero', () => {
+  const cfg = G.mergeConfig({ cat_weight: 1, exam_weight: 1 });
+  assert.strictEqual(G.subjectTotal(80, 60, cfg).pct, 70);
+  const r = G.subjectTotal(80, null, cfg); // exam missing → not treated as 0
+  assert.strictEqual(r.pct, 80);
+  assert.deepStrictEqual(r.missing, ['exam']);
+  assert.strictEqual(G.subjectTotal(null, null, cfg).pct, null);
+});
+
+ok('annual weighted terms', () => {
+  const cfg = G.mergeConfig({ term_weights: [1, 1, 2], decimals: 1 });
+  const r = G.annualAverage([80, 60, 90], cfg);
+  assert.strictEqual(r.pct, 80); // (80+60+180)/4
+  const r2 = G.annualAverage([80, null, 90], cfg);
+  assert.strictEqual(r2.pct, 86.7); // (80+180)/3
+  assert.deepStrictEqual(r2.missing, [1]);
+});
+
+ok('mark validation', () => {
+  assert.strictEqual(G.validateMark(110, 100), 'Mark 110 exceeds maximum 100');
+  assert.strictEqual(G.validateMark(50, 100), null);
+  assert.strictEqual(G.validateMark(null, 100), null);
+});
+
+ok('promotion', () => {
+  const cfg = G.mergeConfig({ promotion_min_average: 50 });
+  assert.strictEqual(G.promotionStatus(60, cfg), 'Promoted');
+  assert.strictEqual(G.promotionStatus(30, cfg), 'Not promoted');
+  assert.strictEqual(G.promotionStatus(60, G.mergeConfig(null)), null);
+});
+
+console.log(`\n${pass} checks passed${process.exitCode ? ' — FAILURES above' : ''}`);
