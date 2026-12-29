@@ -21,7 +21,7 @@ const rd = require('../lib/reportData');
 const { auditLog } = require('../lib/reportCardSchema');
 const { SCALAR_FIELDS, SUBJECT_FIELDS, TERM_FIELDS } = require('../lib/reportFields');
 const { mergeConfig, DEFAULT_CONFIG } = require('../lib/gradingEngine');
-const { versionBuffer, loadMappings, activeMappings, resolveTemplateVersion, cardSubjectsForStudent } = require('../lib/reportRender');
+const { versionBuffer, loadMappings, activeMappings, resolveTemplateVersion, cardSubjectsForStudent, renderCardForStudent, withCardGrades } = require('../lib/reportRender');
 const { seedMappings } = require('../lib/templateMappings');
 
 const router = express.Router();
@@ -323,6 +323,7 @@ router.delete('/templates/:id', authenticateToken, requireRole('head_teacher', '
     for (const p of files.flatMap((f) => [f.file_path, f.front_path, f.back_path])) {
       try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch (_) {}
     }
+    try { fs.rmdirSync(reportTemplatesDir(template.school_id, template.id)); } catch (_) {}
     await auditLog({ schoolId: template.school_id, userId: req.user.id, action: 'template_deleted', entity: 'report_card_templates', entityId: template.id, meta: { name: template.name, report_type: template.report_type } });
     res.json({ ok: true });
   } catch (e) {
@@ -433,9 +434,9 @@ router.post('/templates/:id/preview', authenticateToken, requireRole(...STAFF), 
     if (!manage.ok && !canAdminister(req.user, template.school_id)) return res.status(403).json({ error: 'Not your class.' });
     const period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [periodId])).rows[0];
     if (!period) return res.status(404).json({ error: 'Reporting period not found.' });
-    const cfg = await rd.getGradingConfig(template.school_id);
     const buf = versionBuffer(version);
     if (!buf) return res.status(404).json({ error: 'Template file missing.' });
+    const cfg = withCardGrades(await rd.getGradingConfig(template.school_id), buf);
     const mappings = activeMappings(await loadMappings(version.id));
     const { data } = await rd.buildReportData({ classId, studentId, period, gradingConfig: cfg });
     const { buffer, warnings } = generateReportDocx(buf, mappings, version.analysis, data, cfg);
@@ -779,7 +780,7 @@ async function runJob(jobId) {
   try {
     await pool.query(`UPDATE report_card_jobs SET status='running' WHERE id=$1`, [jobId]);
     const period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [job.period_id])).rows[0];
-    const cfg = await rd.getGradingConfig(job.school_id);
+    const schoolCfg = await rd.getGradingConfig(job.school_id);
     const CANONICAL = new Set(require('../lib/reportFields').FIELD_KEYS);
     const forcedVersion = job.template_version_id
       ? (await pool.query('SELECT * FROM report_template_versions WHERE id = $1', [job.template_version_id])).rows[0]
@@ -812,6 +813,7 @@ async function runJob(jobId) {
       const mappings = ctx?.mappings || [];
       const analysis = ctx?.analysis || null;
       const unmappedPlaceholders = ctx?.unmappedPlaceholders || [];
+      const cfg = withCardGrades(schoolCfg, templateBuf);
       const position = cfg.show_position
         ? await rd.classPositions({ classId, period, gradingConfig: cfg, subjects })
         : { pos: {}, size: 0 };
@@ -940,20 +942,15 @@ router.post('/preview', authenticateToken, requireRole(...STAFF), async (req, re
     if (!manage.ok && !(schoolId && periodSchool === schoolId) && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Not your class.' });
     }
-    const { levelKey } = await rd.subjectsForClass(classId);
-    const version = await resolveTemplateVersion(periodSchool, period.report_type, null, levelKey);
-    if (!version) {
+    const rendered = await renderCardForStudent({
+      classId, studentId, period, schoolId: periodSchool, teacherComment: req.body?.teacher_comment,
+    });
+    if (!rendered) {
       return res.status(404).json({
         error: `No ${period.report_type.replace('_', ' ')} report card has been uploaded for this class level yet — ask your head teacher to add it in Report Cards → Templates.`,
       });
     }
-    const buf = versionBuffer(version);
-    if (!buf) return res.status(404).json({ error: 'Report card file missing on the server.' });
-    const cfg = await rd.getGradingConfig(periodSchool);
-    const mappings = activeMappings(await loadMappings(version.id));
-    const { data } = await rd.buildReportData({ classId, studentId, period, gradingConfig: cfg });
-    if (req.body?.teacher_comment) data.class_teacher_comment = String(req.body.teacher_comment);
-    const { buffer, warnings } = generateReportDocx(buf, mappings, version.analysis, data, cfg);
+    const { buffer, warnings, data } = rendered;
     res.setHeader('X-Report-Warnings', encodeURIComponent(JSON.stringify(warnings)));
     if (req.query.format === 'pdf') {
       // inline preview: render the produced card as PDF (LibreOffice on the server)
@@ -1353,12 +1350,12 @@ router.post('/reports/:id/regenerate', authenticateToken, requireRole(...STAFF),
     const g = await getReportChecked(req, res);
     if (!g) return;
     const period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [g.period_id])).rows[0];
-    const cfg = await rd.getGradingConfig(g.school_id);
     const { subjects, levelKey } = await rd.subjectsForClass(g.class_id);
     const version = g.template_version_id
       ? (await pool.query('SELECT * FROM report_template_versions WHERE id = $1', [g.template_version_id])).rows[0]
       : await resolveTemplateVersion(g.school_id, period.report_type, null, levelKey);
     const templateBuf = version ? versionBuffer(version) : null;
+    const cfg = withCardGrades(await rd.getGradingConfig(g.school_id), templateBuf);
     const mappings = version ? activeMappings(await loadMappings(version.id)) : [];
     const position = cfg.show_position
       ? await rd.classPositions({ classId: g.class_id, period, gradingConfig: cfg, subjects })

@@ -11,7 +11,7 @@ const { getOrCreateParentInviteToken } = require('../lib/parentInvite');
 const { resolveFrontendUrl, buildParentInvitePath } = require('../lib/frontendUrl');
 const { createUploadFields, getUploadsRoot } = require('../lib/uploads');
 const r2 = require('../lib/r2');
-const { renderCardForStudent } = require('../lib/reportRender');
+const { renderCardForStudent, hasActiveCard } = require('../lib/reportRender');
 const { sheetForTerm: reportTermSheet, numberedSheets } = require('../lib/reportData');
 
 const router = express.Router();
@@ -926,6 +926,7 @@ async function sheetForTerm(classId, term) {
   const active = await getActiveSheet(classId);
   return term ? reportTermSheet(classId, term) : active;
 }
+const NO_CARD = 'No report card is uploaded for this class level — ask your Head Teacher to add it in Report Cards → Templates.';
 const NO_TERM_SHEET = (term) => `Term ${String(term || '').replace(/^term\s*/i, '')} has no marks sheet yet — create it in the Marks tab first.`;
 
 /** Ordered union: items in refOrder first (in that order), then the rest alphabetically. */
@@ -1304,25 +1305,19 @@ router.post('/:classId/midterm-report', authenticateToken, requireRole('teacher'
 
 /**
  * Render the student's report inside the school's uploaded .docx card (Report
- * Cards system). Returns a folder file entry, or null when the school has no
- * uploaded card for this level — caller falls back to the built-in layout.
+ * Cards system) and return its folder file entry. Only the current uploaded card is
+ * ever used: a missing/failed card is an error, not a different design.
  */
 async function uploadedCardFile(classId, student, reportType, { term, year, comment, namePrefix }) {
-  try {
     const sid = await schoolIdForClass(classId);
-    if (!sid) return null;
     const rendered = await renderCardForStudent({
       classId, studentId: student.id, schoolId: sid,
       period: { report_type: reportType, term_label: term || null, academic_year: year || '' },
       teacherComment: comment,
     });
-    if (!rendered) return null;
+    if (!rendered) throw new Error('The uploaded report card is no longer available.');
     const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
     return { name: `${namePrefix}-${safe}.docx`, data: rendered.buffer };
-  } catch (e) {
-    console.error('[uploaded card]', e.message);
-    return null;
-  }
 }
 
 /** Build every report file for the class: proclamation + marks list + one .doc per student. */
@@ -1331,6 +1326,7 @@ async function collectReportFiles(classId, body, user) {
   if (!manage?.ok) return { error: 'You cannot generate reports for this class.', status: 403 };
 
   const p = await resolveReportParams(classId, body);
+  if (!(await hasActiveCard(classId, 'mid_term'))) return { error: NO_CARD, status: 409 };
   if (!(await sheetForTerm(classId, p.term))) return { error: NO_TERM_SHEET(p.term), status: 409 };
   let roster = (await pool.query(
     `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id
@@ -1345,17 +1341,9 @@ async function collectReportFiles(classId, body, user) {
   const summary = [];
   for (const student of roster) {
     const scores = await subjectScores(classId, student.id);
-    // the school's uploaded card wins; built-in layout only when no card exists
-    const cardFile = await uploadedCardFile(classId, student, 'mid_term', {
+    files.push(await uploadedCardFile(classId, student, 'mid_term', {
       term: p.term, year: p.year, comment: p.comment, namePrefix: `MidTerm-${p.term}-Report`,
-    });
-    if (cardFile) {
-      files.push(cardFile);
-    } else {
-      const doc = buildReportHtml({ student, teacherName, schoolName: p.schoolName, district: p.district, level: p.level, year: p.year, term: p.term, logo: p.logo, comment: p.comment, subjects: p.subjects, scores });
-      const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
-      files.push({ name: `MidTerm-${p.term}-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
-    }
+    }));
     let total = 0; let marked = 0;
     for (const s of p.subjects) {
       const sc = scores[canonSubj(s)];
@@ -2223,6 +2211,7 @@ async function collectEndTermFiles(classId, body, user, req) {
 
   const sheet = await sheetForTerm(classId, p.term);
   if (!sheet) return { error: NO_TERM_SHEET(p.term), status: 409 };
+  if (!(await hasActiveCard(classId, 'end_term'))) return { error: NO_CARD, status: 409 };
   const template = await loadSchoolTemplate(await schoolIdForClass(classId), 'end_term');
   const { pos, size } = await endtermPositions(classId, p.subjects, sheet.id);
   const teacherName = (await pool.query('SELECT name FROM users WHERE id=$1', [user.id])).rows[0]?.name || '';
@@ -2232,21 +2221,9 @@ async function collectEndTermFiles(classId, body, user, req) {
   for (const student of roster) {
     const cat = await subjectScoresForSheet(classId, student.id, sheet.id);
     const exam = await examScores(classId, student.id, sheet.id);
-    // the school's uploaded card wins; built-in layout only when no card exists
-    const cardFile = await uploadedCardFile(classId, student, 'end_term', {
+    files.push(await uploadedCardFile(classId, student, 'end_term', {
       term: p.term, year: p.year, comment: p.comment, namePrefix: `EndTerm-${p.term}-Report`,
-    });
-    if (cardFile) {
-      files.push(cardFile);
-    } else {
-      const doc = buildEndTermHtml({
-        student, teacherName, schoolName: p.schoolName, district: p.district, level: p.level,
-        year: p.year, term: p.term, logo: p.logo, comment: p.comment, subjects: p.subjects,
-        cat, exam, position: pos[student.id] || null, classSize: size, template, apiBase,
-      });
-      const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
-      files.push({ name: `EndTerm-${p.term}-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
-    }
+    }));
     const { grandPct } = endtermSubjectRows(p.subjects, cat, exam);
     summary.push({ name: student.name, pct: grandPct, rank: pos[student.id] });
   }
@@ -2748,6 +2725,7 @@ router.post('/:classId/yearly-report', authenticateToken, requireRole('teacher',
 async function collectYearlyFiles(classId, body, user, req) {
   const manage = await userCanManageClass(user, classId);
   if (!manage?.ok) return { error: 'You cannot generate reports for this class.', status: 403 };
+  if (!(await hasActiveCard(classId, 'yearly'))) return { error: NO_CARD, status: 409 };
   const settings = await loadSettings(classId);
   let roster = (await pool.query(
     `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
@@ -2766,22 +2744,9 @@ async function collectYearlyFiles(classId, body, user, req) {
   const summary = [];
   for (const student of roster) {
     const yearRows = await yearlySubjectRows(classId, student.id, sheets, settings.subjects);
-    // the school's uploaded card wins; built-in layout only when no card exists
-    const cardFile = await uploadedCardFile(classId, student, 'yearly', {
-      term: 'Year', year: settings.academic_year, comment, namePrefix: 'Yearly-Report',
-    });
-    if (cardFile) {
-      files.push(cardFile);
-    } else {
-      const doc = buildYearlyHtml({
-        student, teacherName, schoolName: settings.school_name, district: settings.district,
-        level: settings.level, year: settings.academic_year, logo: settings.logo, comment,
-        subjects: settings.subjects, sheets, yearRows, position: pos[student.id] || null,
-        classSize: size, template, apiBase,
-      });
-      const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
-      files.push({ name: `Yearly-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
-    }
+    files.push(await uploadedCardFile(classId, student, 'yearly', {
+      term: null, year: settings.academic_year, comment, namePrefix: 'Yearly-Report',
+    }));
     summary.push({ name: student.name, pct: yearRows.yearPct });
   }
   summary.sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));

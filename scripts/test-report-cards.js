@@ -348,7 +348,7 @@ ok('Term 2 report: each term in its own columns, MAX holds the maximum', () => {
   });
   assert.deepStrictEqual(T[1][2].slice(0, 12), ['English', '40', '30', '___', '30', '75', 'B', '20', '___', '20', '50', 'C']);
   assert(T[1][2].slice(12).every((c) => c === '___'), 'term 3 and annual stay blank');
-  assert(T[1][5].slice(1).every((c) => /^_+$/.test(c)), 'TOTAL row is not a subject');
+  assert.deepStrictEqual(T[1][5].slice(0, 12), ['TOTAL', '40', '30', '___', '30', '75', 'B', '20', '___', '20', '50', 'C']);
   assert.deepStrictEqual(T[2][1], ['Percentage', '75', '50', '____', '____']);
   assert.deepStrictEqual(T[3].map((r) => r[1]), ['', 'Good', '']);
   assert.strictEqual(T[4][0][1], '2026-2027', 'repeated label on the back page filled');
@@ -361,6 +361,41 @@ ok('no marks and no school year: the card keeps its own blanks', () => {
   });
   assert.strictEqual(T[1][2][1], '_____', 'no invented maximum');
   assert.strictEqual(T[0][0][1], '____');
+});
+
+ok('card with printed MAX: its maxima, scale, totals and blanks drive the result', () => {
+  const br = (...l) => `<w:p><w:r>${l.map((x) => `<w:t xml:space="preserve">${x}</w:t>`).join('<w:br/>')}</w:r></w:p>`;
+  const card = makeDocx(
+    br('PROVINCE / CITY: ______', 'DISTRICT: ______') + p('REGISTRATION ID (NESA/SDMS): ______') + p('TERM:  [  ] Term 1    [  ] Term 2') +
+    p('POSITION IN CLASS:  ____  out of  ____') +
+    `<w:tbl><w:tblPr/><w:tr>${cell('SUBJECT')}${span('MAXIMUM', 3)}${span('TERM ____ / 20___ - 20___', 5)}</w:tr>` +
+    `${row('', 'CAT', 'ET', 'TOT', 'CAT', 'ET', 'TOT', '%', 'GR')}${row('Conduct', '', '', '40', '', '', '..... / 40', '', '')}` +
+    `${row('English', '80', '80', '160', '', '', '', '', '')}${row('Creative Arts', '20', '20', '40', '', '', '', '', '')}` +
+    `${row('TOTAL', '100', '100', '200', '', '', '', '', '')}${row('PERCENTAGE (%)', '', '', '', '', '', '', '____%', '')}</w:tbl>` +
+    `<w:tbl><w:tblPr/>${row('Final Grade (%)', '100-80', '79-75', '74-60', '59-00')}${row('Letter Grade', 'A', 'B', 'E', 'F')}</w:tbl>`);
+  const { withCardGrades } = require('../lib/reportRender');
+  const cfg = withCardGrades(G.mergeConfig(null), card);
+  assert.deepStrictEqual([90, 76, 63.8, 20].map((n) => G.getGrade(n, cfg)), ['A', 'B', 'E', 'F']);
+  const det = (cat, exam, pct) => ({ cat, cat_out: 40, exam, exam_out: 100, total: cat + exam, max: 140, pct, grade: G.getGrade(pct, cfg) });
+  const a = analyzeDocx(card, 'm.docx');
+  const run = (subjects) => {
+    const { buffer } = generateReportDocx(card, [], a, {
+      current_term: 1, term_name: 'Term I', academic_year: '2026-2027', school_district: 'Muhanga', class_position: 3, class_size: 44, subjects,
+    }, cfg);
+    return { x: docText(buffer), T: tableToMatrix(tableRanges(docText(buffer))[0].xml) };
+  };
+  const en = { subject_name: 'English', out_of: 140, period: det(20, 70, 60) };
+  const { x, T } = run([en, { subject_name: 'Creative Arts', out_of: 140, period: det(40, 80, 90) }]);
+  assert.deepStrictEqual(T[3], ['English', '80', '80', '160', '40 / 80', '56 / 80', '96 / 160', '60', 'E']);
+  assert.deepStrictEqual(T[5], ['TOTAL', '100', '100', '200', '60', '72', '132', '', '']);
+  assert.deepStrictEqual(T[6].slice(7), ['66%', 'E']);
+  assert.strictEqual(T[2][6], '..... / 40', 'conduct is not a subject');
+  assert(x.includes('PROVINCE / CITY: ______<') && x.includes('DISTRICT: Muhanga<'));
+  assert(x.includes('(NESA/SDMS): ______<'), 'official registration number never guessed');
+  assert(x.includes('[X] Term 1    [  ] Term 2') && x.includes('POSITION IN CLASS:  3  out of  44'));
+  const part = run([en]).T;
+  assert.deepStrictEqual(part[5].slice(4), ['', '', '', '', ''], 'no total while a subject has no marks');
+  assert.strictEqual(part[6][7], '____%');
 });
 
 ok('card subjects come from the uploaded card', () => {
