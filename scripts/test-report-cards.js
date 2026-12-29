@@ -472,7 +472,7 @@ ok('bottom rows: percentage, rank out of class size, and remarks are completed',
   assert.deepStrictEqual(T[2].slice(0, 9), ['English', '80', '80', '160', '40', '56', '96', '60', T[2][8]]);
   assert.strictEqual(T[4][7], '60%', 'percentage row gets the class totals %');
   assert.strictEqual(T[5][1], '35 out of 44', 'rank is the position out of the class size');
-  assert.strictEqual(T[6][1], 'Work harder', 'remarks get the teacher comment');
+  assert.strictEqual(T[6][4], 'Work harder', 'remarks land in this term\u2019s slot');
 });
 
 console.log(`\n${pass} checks passed${process.exitCode ? ' — FAILURES above' : ''}`);
