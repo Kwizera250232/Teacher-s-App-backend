@@ -412,4 +412,43 @@ ok('card subjects come from the uploaded card', () => {
   assert.deepStrictEqual(printedSubjects(termCard, analyzeDocx(termCard, 't.docx')), ['English', 'Social Studies & Religious Education']);
 });
 
+ok('every school vocabulary lands test marks and exam marks in their own columns — never swapped', () => {
+  const cardFor = (group, subs) => makeDocx(
+    '<w:tbl><w:tblPr/><w:tr>' + cell('SUBJECT') + span(group, subs.length) + '</w:tr>' +
+    row('', ...subs) + row('English', ...blanks(subs.length)) + '</w:tbl>');
+  const colsOf = (group, subs) => analyzeDocx(cardFor(group, subs), 'v.docx').subjects_table.columns;
+  let c = colsOf('TERM 1', ['EU', 'ET', 'TOT', '%', 'GR']);
+  assert.strictEqual(c[1], 'term1_cat'); assert.strictEqual(c[2], 'term1_exam');
+  c = colsOf('TERM 1', ['E.U.', 'E.T.', 'TOT', '%', 'GR']);          // punctuation variants
+  assert.strictEqual(c[1], 'term1_cat'); assert.strictEqual(c[2], 'term1_exam');
+  c = colsOf('TERM 1', ['END UNIT ASSESSMENT', 'END TERM ASSESSMENT', 'TOT']);
+  assert.strictEqual(c[1], 'term1_cat'); assert.strictEqual(c[2], 'term1_exam');
+  c = colsOf('TERM 1', ['TEST', 'EXAM', 'TOT']);
+  assert.strictEqual(c[1], 'term1_cat'); assert.strictEqual(c[2], 'term1_exam');
+  c = colsOf('TERM 1', ['CAT', 'TEST', 'TOT']);                     // duplicated 'cat' labels — the last is the exam
+  assert.strictEqual(c[1], 'term1_cat'); assert.strictEqual(c[2], 'term1_exam');
+  c = colsOf('TERM 1', ['EXAM', 'CAT', 'TOT']);                     // explicit labels kept even reversed
+  assert.strictEqual(c[1], 'term1_exam'); assert.strictEqual(c[2], 'term1_cat');
+  c = colsOf('TERM 1', ['X1', 'X2', 'TOT']);                        // unlabeled — first = unit marks, last = exam
+  assert.strictEqual(c[1], 'term1_cat'); assert.strictEqual(c[2], 'term1_exam');
+  c = colsOf('TERM 1', ['S1', 'S2', 'S3', 'TOT']);                  // middle column never guessed
+  assert.strictEqual(c[1], 'term1_cat'); assert.strictEqual(c[2], undefined); assert.strictEqual(c[3], 'term1_exam');
+  c = colsOf('TRIMESTRE 2', ['EU', 'ET', 'TOT']);                   // trimester vocabulary → its own term
+  assert.strictEqual(c[1], 'term2_cat'); assert.strictEqual(c[2], 'term2_exam');
+  c = colsOf('1ST TERM', ['EU', 'ET', 'TOT']);
+  assert.strictEqual(c[1], 'term1_cat');
+  c = colsOf('TERM ___', ['EU', 'ET', 'TOT']);                      // blank term = the reported period
+  assert.strictEqual(c[1], 'period_cat'); assert.strictEqual(c[2], 'period_exam');
+});
+
+ok('flat headers: end-term labels can never fall into the CAT column', () => {
+  const colsOf = (heads) => analyzeDocx(makeDocx('<w:tbl><w:tblPr/>' + row(...heads) + row('English', ...blanks(heads.length - 1)) + '</w:tbl>'), 'f.docx').subjects_table.columns;
+  let c = colsOf(['SUBJECT', 'CAT', 'END TERM ASSESSMENT', 'TOTAL']);
+  assert.strictEqual(c[1], 'marks_obtained'); assert.strictEqual(c[2], 'exam_marks'); assert.strictEqual(c[3], 'total_marks');
+  c = colsOf(['SUBJECT', 'CAT', 'TEST', 'TOTAL']);                  // dup 'cat' labels — last becomes the exam column
+  assert.strictEqual(c[1], 'marks_obtained'); assert.strictEqual(c[2], 'exam_marks');
+  c = colsOf(['SUBJECT', 'MARKS', 'OUT OF', 'TOTAL']);
+  assert.strictEqual(c[2], 'maximum_marks');                        // 'OUT OF' is a denominator, never the obtained mark
+});
+
 console.log(`\n${pass} checks passed${process.exitCode ? ' — FAILURES above' : ''}`);
