@@ -303,4 +303,59 @@ ok('promotion', () => {
   assert.strictEqual(G.promotionStatus(60, G.mergeConfig(null)), null);
 });
 
+console.log('— term placement —');
+// stub the DB so report-data helpers load without a connection
+require.cache[require.resolve('../db')] = { id: 'db', filename: 'db', loaded: true, exports: { query: async () => ({ rows: [] }) } };
+const { termNumber, numberedSheets } = require('../lib/reportData');
+const { printedSubjects } = require('../lib/reportRender');
+
+ok('term labels resolve to their number; other words never do', () => {
+  assert.deepStrictEqual(['Term I', 'II', 'term 3', 'Second term', 'Term II 2026', '1st term'].map(termNumber), [1, 2, 3, 2, 2, 1]);
+  assert.deepStrictEqual(['Year', '', null, 'Marks 2026'].map(termNumber), [null, null, null, null]);
+});
+
+ok('duplicate Term I sheets never become Term II', () => {
+  const s = numberedSheets([{ id: 3, name: 'Term I', active: true }, { id: 4, name: 'Term I', active: false }]);
+  assert.deepStrictEqual(s.map((x) => [x.id, x.term]), [[3, 1]]);
+  const s2 = numberedSheets([{ id: 1, name: 'Term I' }, { id: 9, name: 'Term III', active: true }]);
+  assert.deepStrictEqual(s2.map((x) => [x.id, x.term]), [[1, 1], [9, 3]]);
+});
+
+const span = (t, n) => `<w:tc><w:tcPr><w:gridSpan w:val="${n}"/></w:tcPr>${p(t)}</w:tc>`;
+const SUBS = ['EU', 'ET', 'TOT', '%', 'GR'];
+const blanks = (n) => Array(n).fill('___');
+const termCard = makeDocx(
+  `<w:tbl><w:tblPr/>${row('Academic Year', '____')}</w:tbl>` +
+  `<w:tbl><w:tblPr/><w:tr>${cell('SUBJECT')}${cell('MAX')}${span('TERM 1', 5)}${span('TERM 2', 5)}${span('TERM 3', 5)}${span('ANNUAL', 4)}</w:tr>` +
+  `${row('', '', ...SUBS, ...SUBS, ...SUBS, 'TOT', 'MAX', '%', 'GR')}` +
+  `${row('English', '_____', ...blanks(19))}${row('Social Studies &amp; Religious Education', '_____', ...blanks(19))}${row('Other: ____', '_____', ...blanks(19))}${row('TOTAL', '_____', ...blanks(19))}</w:tbl>` +
+  `<w:tbl><w:tblPr/>${row('Indicator', 'Term 1', 'Term 2', 'Term 3', 'Annual')}${row('Percentage', '____', '____', '____', '____')}</w:tbl>` +
+  `<w:tbl><w:tblPr/>${row('Term 1 comment', '')}${row('Term 2 comment', '')}${row('Overall / annual comment', '')}</w:tbl>` +
+  `<w:tbl><w:tblPr/>${row('Academic Year', '____')}</w:tbl>`);
+const fillTermCard = (data) => {
+  const a = analyzeDocx(termCard, 't.docx');
+  const mappings = a.suggested_mappings.filter((m) => m.suggested_field).map((m) => ({ doc_field: m.doc_field, uclass_field: m.suggested_field, context: m.context }));
+  const { buffer } = generateReportDocx(termCard, mappings, a, data, G.mergeConfig(null));
+  return tableRanges(docText(buffer)).map((t) => tableToMatrix(t.xml));
+};
+const t1 = { cat: 30, cat_out: 40, exam: null, exam_out: null, total: 30, max: 40, pct: 75, grade: 'B' };
+const t2 = { cat: 20, cat_out: 40, exam: null, exam_out: null, total: 20, max: 40, pct: 50, grade: 'C' };
+
+ok('Term 2 report: each term in its own columns, MAX holds the maximum', () => {
+  const T = fillTermCard({
+    current_term: 2, term_averages: { 1: 75, 2: 50, 3: null }, overall_average: 50, class_teacher_comment: 'Good', academic_year: '2026-2027',
+    subjects: [{ subject_name: 'English', out_of: 40, total_marks: 50, percentage: 50, term1: t1, term2: t2, term3: null, period: t2, annual: null }],
+  });
+  assert.deepStrictEqual(T[1][2].slice(0, 12), ['English', '40', '30', '___', '30', '75', 'B', '20', '___', '20', '50', 'C']);
+  assert(T[1][2].slice(12).every((c) => c === '___'), 'term 3 and annual stay blank');
+  assert(T[1][5].slice(1).every((c) => /^_+$/.test(c)), 'TOTAL row is not a subject');
+  assert.deepStrictEqual(T[2][1], ['Percentage', '75', '50', '____', '____']);
+  assert.deepStrictEqual(T[3].map((r) => r[1]), ['', 'Good', '']);
+  assert.strictEqual(T[4][0][1], '2026-2027', 'repeated label on the back page filled');
+});
+
+ok('card subjects come from the uploaded card', () => {
+  assert.deepStrictEqual(printedSubjects(termCard, analyzeDocx(termCard, 't.docx')), ['English', 'Social Studies & Religious Education']);
+});
+
 console.log(`\n${pass} checks passed${process.exitCode ? ' — FAILURES above' : ''}`);

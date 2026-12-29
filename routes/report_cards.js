@@ -21,13 +21,24 @@ const rd = require('../lib/reportData');
 const { auditLog } = require('../lib/reportCardSchema');
 const { SCALAR_FIELDS, SUBJECT_FIELDS, TERM_FIELDS } = require('../lib/reportFields');
 const { mergeConfig, DEFAULT_CONFIG } = require('../lib/gradingEngine');
-const { versionBuffer, loadMappings, activeMappings, resolveTemplateVersion, renderCardForStudent } = require('../lib/reportRender');
+const { versionBuffer, loadMappings, activeMappings, resolveTemplateVersion, cardSubjectsForStudent } = require('../lib/reportRender');
+const { seedMappings } = require('../lib/templateMappings');
 
 const router = express.Router();
 
 const REPORT_TYPES = new Set(['mid_term', 'end_term', 'yearly']);
+const TEMPLATE_TYPES = new Set([...REPORT_TYPES, 'all']);
 const TEMPLATE_LEVELS = new Set(['nursery', 'primary', 'secondary']);
 const STAFF = ['teacher', 'head_teacher', 'admin'];
+
+/** A card used for all reports replaces the level's other active cards (switched off, not deleted). */
+async function deactivateOtherTemplates(template) {
+  await pool.query(
+    `UPDATE report_card_templates SET is_active = FALSE, updated_at = NOW()
+     WHERE school_id = $1 AND id <> $2 AND is_active AND lower(COALESCE(division,'')) = lower(COALESCE($3,''))`,
+    [template.school_id, template.id, template.division]
+  );
+}
 
 /** Normalise a division/level input â†’ 'nursery'|'primary'|'secondary'|null. */
 function normLevel(v) {
@@ -152,7 +163,7 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
     const back = req.files?.file_back?.[0] || null;
     if (!front) return res.status(400).json({ error: 'A front-page .docx file is required.' });
     const reportType = String(req.body.report_type || '');
-    if (!REPORT_TYPES.has(reportType)) return res.status(400).json({ error: 'report_type must be mid_term, end_term or yearly.' });
+    if (!TEMPLATE_TYPES.has(reportType)) return res.status(400).json({ error: 'report_type must be mid_term, end_term, yearly or all.' });
     const level = normLevel(req.body.division);
     if (req.body.division && !level) return res.status(400).json({ error: 'Level must be nursery, primary or secondary.' });
     const name = String(req.body.name || front.originalname.replace(/\.docx$/i, '')).slice(0, 200);
@@ -200,6 +211,7 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
       [template.id, dest, fileName, buf.length, JSON.stringify(analysis), req.user.id, frontPath, backPath]
     );
     await seedMappings(insV.rows[0].id, analysis);
+    if (reportType === 'all') await deactivateOtherTemplates(template);
     await auditLog({ schoolId, userId: req.user.id, action: 'template_uploaded', entity: 'report_card_templates', entityId: template.id, meta: { name, report_type: reportType } });
     res.status(201).json({ template, version: insV.rows[0], analysis });
   } catch (e) {
@@ -207,31 +219,6 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
     res.status(500).json({ error: 'Could not upload the template.' });
   }
 });
-
-/** Auto-seed mappings from analysis: suggestions at 0.7+ confirmed — the head
- *  teacher can still correct any mapping in Templates → Fields. */
-async function seedMappings(versionId, analysis) {
-  const rows = [];
-  for (const sug of analysis.suggested_mappings || []) {
-    const confirmed = sug.confidence >= 0.7 && !!sug.suggested_field;
-    rows.push([versionId, sug.doc_field, sug.suggested_field || null, sug.confidence || 0, confirmed, sug.context || null, null]);
-  }
-  // subjects-table column mappings
-  if (analysis.subjects_table) {
-    const st = analysis.subjects_table;
-    rows.push([versionId, `__subjects_table:${st.table_index}`, 'subjects', 0.95, true, `table:${st.table_index}`, null]);
-    for (const [ci, field] of Object.entries(st.columns || {})) {
-      const header = st.colLabels?.[ci] || analysis.tables?.[st.table_index]?.preview?.[st.headerRow]?.[ci] || `Column ${Number(ci) + 1}`;
-      rows.push([versionId, `Table ${st.table_index + 1} â€” "${header}"`, field, 0.9, true, `table:${st.table_index}`, Number(ci)]);
-    }
-  }
-  for (const r of rows) {
-    await pool.query(
-      `INSERT INTO report_template_mappings (version_id, doc_field, uclass_field, confidence, confirmed, context, column_index)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (version_id, doc_field) DO NOTHING`, r
-    );
-  }
-}
 
 router.get('/templates/:id', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
@@ -306,15 +293,19 @@ router.put('/templates/:id', authenticateToken, requireRole('head_teacher', 'adm
     if (!template) return res.status(404).json({ error: 'Template not found.' });
     if (!canAdminister(req.user, template.school_id)) return res.status(403).json({ error: 'Not allowed.' });
     const b = req.body || {};
-    await pool.query(
+    if (b.report_type !== undefined && !TEMPLATE_TYPES.has(b.report_type)) {
+      return res.status(400).json({ error: 'report_type must be mid_term, end_term, yearly or all.' });
+    }
+    const updated = (await pool.query(
       `UPDATE report_card_templates SET
          name = COALESCE($2, name), division = COALESCE($3, division),
          description = COALESCE($4, description),
-         is_active = COALESCE($5, is_active), updated_at = NOW()
-       WHERE id = $1`,
+         is_active = COALESCE($5, is_active), report_type = COALESCE($6, report_type), updated_at = NOW()
+       WHERE id = $1 RETURNING *`,
       [template.id, b.name ?? null, b.division ?? null, b.description ?? null,
-       b.is_active === undefined ? null : Boolean(b.is_active)]
-    );
+       b.is_active === undefined ? null : Boolean(b.is_active), b.report_type ?? null]
+    )).rows[0];
+    if (updated.report_type === 'all' && updated.is_active && (b.report_type || b.is_active)) await deactivateOtherTemplates(updated);
     await auditLog({ schoolId: template.school_id, userId: req.user.id, action: 'template_updated', entity: 'report_card_templates', entityId: template.id, meta: b });
     res.json({ ok: true });
   } catch (e) {
@@ -327,10 +318,12 @@ router.delete('/templates/:id', authenticateToken, requireRole('head_teacher', '
     const { template } = await getTemplateWithVersion(req.params.id);
     if (!template) return res.status(404).json({ error: 'Template not found.' });
     if (!canAdminister(req.user, template.school_id)) return res.status(403).json({ error: 'Not allowed.' });
-    const files = (await pool.query('SELECT file_path FROM report_template_versions WHERE template_id = $1', [template.id])).rows;
+    const files = (await pool.query('SELECT file_path, front_path, back_path FROM report_template_versions WHERE template_id = $1', [template.id])).rows;
     await pool.query('DELETE FROM report_card_templates WHERE id = $1', [template.id]);
-    for (const f of files) { try { if (f.file_path && fs.existsSync(f.file_path)) fs.unlinkSync(f.file_path); } catch (_) {} }
-    await auditLog({ schoolId: template.school_id, userId: req.user.id, action: 'template_deleted', entity: 'report_card_templates', entityId: template.id });
+    for (const p of files.flatMap((f) => [f.file_path, f.front_path, f.back_path])) {
+      try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch (_) {}
+    }
+    await auditLog({ schoolId: template.school_id, userId: req.user.id, action: 'template_deleted', entity: 'report_card_templates', entityId: template.id, meta: { name: template.name, report_type: template.report_type } });
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ error: 'Internal server error.' });
@@ -885,6 +878,30 @@ async function runJob(jobId) {
     await pool.query(`UPDATE report_card_jobs SET status='failed', error=$2, finished_at=NOW() WHERE id=$1`, [jobId, e.message]);
   }
 }
+
+// Subjects printed on the class's active card + the student's marks for them
+router.get('/card-subjects', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const classId = parseInt(req.query.class_id, 10);
+    const studentId = parseInt(req.query.student_id, 10);
+    const reportType = String(req.query.report_type || '');
+    if (!classId || !studentId || !REPORT_TYPES.has(reportType)) {
+      return res.status(400).json({ error: 'class_id, student_id and report_type are required.' });
+    }
+    const schoolId = await rd.schoolIdForClass(classId);
+    const manage = await userCanManageClass(req.user, classId);
+    if (!manage.ok && !canAdminister(req.user, schoolId)) return res.status(403).json({ error: 'Not your class.' });
+    const term = req.query.term || null;
+    const out = await cardSubjectsForStudent({
+      classId, studentId, schoolId, period: { id: 0, report_type: reportType, term_label: term, academic_year: '' },
+    });
+    const hasSheet = reportType === 'yearly' || Boolean(await rd.sheetForTerm(classId, term));
+    res.json({ template: out?.template || null, subjects: out?.subjects || [], has_sheet: hasSheet });
+  } catch (e) {
+    console.error('[report-cards card-subjects]', e);
+    res.status(500).json({ error: 'Could not read the report card.' });
+  }
+});
 
 // Preview the school's real card for one student — resolves the template for
 // the class's level exactly like generation does. Teachers without a card get

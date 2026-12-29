@@ -12,6 +12,7 @@ const { resolveFrontendUrl, buildParentInvitePath } = require('../lib/frontendUr
 const { createUploadFields, getUploadsRoot } = require('../lib/uploads');
 const r2 = require('../lib/r2');
 const { renderCardForStudent } = require('../lib/reportRender');
+const { sheetForTerm: reportTermSheet, numberedSheets } = require('../lib/reportData');
 
 const router = express.Router();
 
@@ -920,16 +921,12 @@ async function subjectScores(classId, studentId) {
   return subjectScoresForSheet(classId, studentId, sheet.id);
 }
 
-/** The sheet that matches a report term ("I" → sheet "Term I"); falls back to the active sheet. */
+/** The marks sheet of a report term, or null when that term has none yet. */
 async function sheetForTerm(classId, term) {
-  const t = String(term || '').replace(/^term\s*/i, '').trim().toLowerCase();
-  if (t) {
-    const sheets = await termSheets(classId);
-    const match = sheets.find((s) => String(s.name || '').replace(/^term\s*/i, '').trim().toLowerCase() === t);
-    if (match) return match;
-  }
-  return getActiveSheet(classId);
+  const active = await getActiveSheet(classId);
+  return term ? reportTermSheet(classId, term) : active;
 }
+const NO_TERM_SHEET = (term) => `Term ${String(term || '').replace(/^term\s*/i, '')} has no marks sheet yet — create it in the Marks tab first.`;
 
 /** Ordered union: items in refOrder first (in that order), then the rest alphabetically. */
 function orderByRef(items, refOrder) {
@@ -1334,6 +1331,7 @@ async function collectReportFiles(classId, body, user) {
   if (!manage?.ok) return { error: 'You cannot generate reports for this class.', status: 403 };
 
   const p = await resolveReportParams(classId, body);
+  if (!(await sheetForTerm(classId, p.term))) return { error: NO_TERM_SHEET(p.term), status: 409 };
   let roster = (await pool.query(
     `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id
      WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
@@ -2060,6 +2058,7 @@ router.get('/:classId/exam-marks', authenticateToken, requireRole('teacher', 'he
     const manage = await userCanManageClass(req.user, classId);
     if (!manage?.ok) return res.status(403).json({ error: 'Not your class.' });
     const sheet = req.query.term ? await sheetForTerm(classId, req.query.term) : await getActiveSheet(classId);
+    if (!sheet) return res.json({ sheet: null, subjects: [], term: req.query.term, exam_total: 100, students: [] });
     const settings = await loadSettings(classId);
     const roster = (await pool.query(
       `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
@@ -2095,6 +2094,7 @@ router.post('/:classId/exam-marks', authenticateToken, requireRole('teacher', 'h
     if (!manage?.ok) return res.status(403).json({ error: 'Not your class.' });
     const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
     const sheet = req.body?.term ? await sheetForTerm(classId, req.body.term) : await getActiveSheet(classId);
+    if (!sheet) return res.status(409).json({ error: NO_TERM_SHEET(req.body.term) });
     // Set "exam out of" without touching marks (marks sheet EXAM column header).
     if (req.body?.update_total_only) {
       const t = Math.min(1000, Math.max(1, Number(req.body.update_total_only) || 100));
@@ -2185,6 +2185,7 @@ router.post('/:classId/endterm-report', authenticateToken, requireRole('teacher'
     if (!student) return res.status(404).json({ error: 'Student not found in this class.' });
 
     const p = await resolveReportParams(classId, req.body);
+    if (!(await sheetForTerm(classId, p.term))) return res.status(409).json({ error: NO_TERM_SHEET(p.term) });
     await saveSettings(classId, p);
     const ctx = await endtermContext(classId, studentId, req.body, req);
     const doc = buildEndTermHtml({
@@ -2221,6 +2222,7 @@ async function collectEndTermFiles(classId, body, user, req) {
   if (!roster.length) return { error: 'No students selected.', status: 400 };
 
   const sheet = await sheetForTerm(classId, p.term);
+  if (!sheet) return { error: NO_TERM_SHEET(p.term), status: 409 };
   const template = await loadSchoolTemplate(await schoolIdForClass(classId), 'end_term');
   const { pos, size } = await endtermPositions(classId, p.subjects, sheet.id);
   const teacherName = (await pool.query('SELECT name FROM users WHERE id=$1', [user.id])).rows[0]?.name || '';
@@ -2685,7 +2687,7 @@ router.get('/:classId/yearly-report/prefill', authenticateToken, requireRole('te
     const manage = await userCanManageClass(req.user, classId);
     if (!manage?.ok) return res.status(403).json({ error: 'Not your class.' });
     const settings = await loadSettings(classId);
-    const sheets = (await termSheets(classId)).slice(-3);
+    const sheets = numberedSheets(await termSheets(classId));
     const tpl = await loadSchoolTemplate(await schoolIdForClass(classId), 'yearly');
     const roster = (await pool.query(
       `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
@@ -2715,7 +2717,7 @@ router.post('/:classId/yearly-report', authenticateToken, requireRole('teacher',
     )).rows[0];
     if (!student) return res.status(404).json({ error: 'Student not found in this class.' });
     const settings = await loadSettings(classId);
-    const sheets = (await termSheets(classId)).slice(-3);
+    const sheets = numberedSheets(await termSheets(classId));
     const yearRows = await yearlySubjectRows(classId, studentId, sheets, settings.subjects);
     const { pos, size } = await yearlyPositions(classId, sheets, settings.subjects);
     const sid = await schoolIdForClass(classId);
@@ -2753,7 +2755,7 @@ async function collectYearlyFiles(classId, body, user, req) {
   const picked = Array.isArray(body?.student_ids) ? body.student_ids.map((x) => parseInt(x, 10)).filter(Boolean) : null;
   if (picked) roster = roster.filter((s) => picked.includes(s.id));
   if (!roster.length) return { error: 'No students selected.', status: 400 };
-  const sheets = (await termSheets(classId)).slice(-3);
+  const sheets = numberedSheets(await termSheets(classId));
   const sid = await schoolIdForClass(classId);
   const template = await loadSchoolTemplate(sid, 'yearly') || await loadSchoolTemplate(sid, 'end_term');
   const { pos, size } = await yearlyPositions(classId, sheets, settings.subjects);
