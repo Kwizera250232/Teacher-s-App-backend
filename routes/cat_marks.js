@@ -11,6 +11,7 @@ const { getOrCreateParentInviteToken } = require('../lib/parentInvite');
 const { resolveFrontendUrl, buildParentInvitePath } = require('../lib/frontendUrl');
 const { createUploadFields, getUploadsRoot } = require('../lib/uploads');
 const r2 = require('../lib/r2');
+const { renderCardForStudent } = require('../lib/reportRender');
 
 const router = express.Router();
 
@@ -1284,6 +1285,7 @@ router.post('/:classId/midterm-report', authenticateToken, requireRole('teacher'
 
     const p = await resolveReportParams(classId, req.body);
     await saveSettings(classId, p);
+    if (req.body.settings_only) return res.json({ ok: true });
 
     const scores = await subjectScores(classId, studentId);
     const teacherName = (await pool.query('SELECT name FROM users WHERE id=$1', [req.user.id])).rows[0]?.name || '';
@@ -1302,6 +1304,29 @@ router.post('/:classId/midterm-report', authenticateToken, requireRole('teacher'
     res.status(500).json({ error: 'Could not build the report right now.' });
   }
 });
+
+/**
+ * Render the student's report inside the school's uploaded .docx card (Report
+ * Cards system). Returns a folder file entry, or null when the school has no
+ * uploaded card for this level — caller falls back to the built-in layout.
+ */
+async function uploadedCardFile(classId, student, reportType, { term, year, comment, namePrefix }) {
+  try {
+    const sid = await schoolIdForClass(classId);
+    if (!sid) return null;
+    const rendered = await renderCardForStudent({
+      classId, studentId: student.id, schoolId: sid,
+      period: { report_type: reportType, term_label: term || null, academic_year: year || '' },
+      teacherComment: comment,
+    });
+    if (!rendered) return null;
+    const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
+    return { name: `${namePrefix}-${safe}.docx`, data: rendered.buffer };
+  } catch (e) {
+    console.error('[uploaded card]', e.message);
+    return null;
+  }
+}
 
 /** Build every report file for the class: proclamation + marks list + one .doc per student. */
 async function collectReportFiles(classId, body, user) {
@@ -1322,9 +1347,17 @@ async function collectReportFiles(classId, body, user) {
   const summary = [];
   for (const student of roster) {
     const scores = await subjectScores(classId, student.id);
-    const doc = buildReportHtml({ student, teacherName, schoolName: p.schoolName, district: p.district, level: p.level, year: p.year, term: p.term, logo: p.logo, comment: p.comment, subjects: p.subjects, scores });
-    const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
-    files.push({ name: `MidTerm-${p.term}-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
+    // the school's uploaded card wins; built-in layout only when no card exists
+    const cardFile = await uploadedCardFile(classId, student, 'mid_term', {
+      term: p.term, year: p.year, comment: p.comment, namePrefix: `MidTerm-${p.term}-Report`,
+    });
+    if (cardFile) {
+      files.push(cardFile);
+    } else {
+      const doc = buildReportHtml({ student, teacherName, schoolName: p.schoolName, district: p.district, level: p.level, year: p.year, term: p.term, logo: p.logo, comment: p.comment, subjects: p.subjects, scores });
+      const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
+      files.push({ name: `MidTerm-${p.term}-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
+    }
     let total = 0; let marked = 0;
     for (const s of p.subjects) {
       const sc = scores[canonSubj(s)];
@@ -2197,13 +2230,21 @@ async function collectEndTermFiles(classId, body, user, req) {
   for (const student of roster) {
     const cat = await subjectScoresForSheet(classId, student.id, sheet.id);
     const exam = await examScores(classId, student.id, sheet.id);
-    const doc = buildEndTermHtml({
-      student, teacherName, schoolName: p.schoolName, district: p.district, level: p.level,
-      year: p.year, term: p.term, logo: p.logo, comment: p.comment, subjects: p.subjects,
-      cat, exam, position: pos[student.id] || null, classSize: size, template, apiBase,
+    // the school's uploaded card wins; built-in layout only when no card exists
+    const cardFile = await uploadedCardFile(classId, student, 'end_term', {
+      term: p.term, year: p.year, comment: p.comment, namePrefix: `EndTerm-${p.term}-Report`,
     });
-    const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
-    files.push({ name: `EndTerm-${p.term}-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
+    if (cardFile) {
+      files.push(cardFile);
+    } else {
+      const doc = buildEndTermHtml({
+        student, teacherName, schoolName: p.schoolName, district: p.district, level: p.level,
+        year: p.year, term: p.term, logo: p.logo, comment: p.comment, subjects: p.subjects,
+        cat, exam, position: pos[student.id] || null, classSize: size, template, apiBase,
+      });
+      const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
+      files.push({ name: `EndTerm-${p.term}-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
+    }
     const { grandPct } = endtermSubjectRows(p.subjects, cat, exam);
     summary.push({ name: student.name, pct: grandPct, rank: pos[student.id] });
   }
@@ -2723,14 +2764,22 @@ async function collectYearlyFiles(classId, body, user, req) {
   const summary = [];
   for (const student of roster) {
     const yearRows = await yearlySubjectRows(classId, student.id, sheets, settings.subjects);
-    const doc = buildYearlyHtml({
-      student, teacherName, schoolName: settings.school_name, district: settings.district,
-      level: settings.level, year: settings.academic_year, logo: settings.logo, comment,
-      subjects: settings.subjects, sheets, yearRows, position: pos[student.id] || null,
-      classSize: size, template, apiBase,
+    // the school's uploaded card wins; built-in layout only when no card exists
+    const cardFile = await uploadedCardFile(classId, student, 'yearly', {
+      term: 'Year', year: settings.academic_year, comment, namePrefix: 'Yearly-Report',
     });
-    const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
-    files.push({ name: `Yearly-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
+    if (cardFile) {
+      files.push(cardFile);
+    } else {
+      const doc = buildYearlyHtml({
+        student, teacherName, schoolName: settings.school_name, district: settings.district,
+        level: settings.level, year: settings.academic_year, logo: settings.logo, comment,
+        subjects: settings.subjects, sheets, yearRows, position: pos[student.id] || null,
+        classSize: size, template, apiBase,
+      });
+      const safe = String(student.name || 'student').replace(/[^\w]+/g, '-').slice(0, 60);
+      files.push({ name: `Yearly-Report-${safe}.doc`, data: Buffer.from('﻿' + doc, 'utf8') });
+    }
     summary.push({ name: student.name, pct: yearRows.yearPct });
   }
   summary.sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));

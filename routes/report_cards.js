@@ -21,6 +21,7 @@ const rd = require('../lib/reportData');
 const { auditLog } = require('../lib/reportCardSchema');
 const { SCALAR_FIELDS, SUBJECT_FIELDS, TERM_FIELDS } = require('../lib/reportFields');
 const { mergeConfig, DEFAULT_CONFIG } = require('../lib/gradingEngine');
+const { versionBuffer, loadMappings, activeMappings, resolveTemplateVersion, renderCardForStudent } = require('../lib/reportRender');
 
 const router = express.Router();
 
@@ -66,23 +67,6 @@ async function getTemplateWithVersion(templateId, versionId) {
       || (await pool.query('SELECT * FROM report_template_versions WHERE template_id = $1 ORDER BY version DESC LIMIT 1', [templateId])).rows[0];
   }
   return { template: t, version: v || null };
-}
-
-function versionBuffer(version) {
-  if (!version?.file_path) return null;
-  const p = version.file_path;
-  return fs.existsSync(p) ? fs.readFileSync(p) : null;
-}
-
-async function loadMappings(versionId) {
-  return (await pool.query(
-    'SELECT * FROM report_template_mappings WHERE version_id = $1 ORDER BY id', [versionId]
-  )).rows;
-}
-
-/** Mappings that actually drive generation: confirmed ones only. */
-function activeMappings(mappings) {
-  return mappings.filter((m) => m.confirmed && m.uclass_field);
 }
 
 /** Classes the user may generate reports for (HT â†’ whole school). */
@@ -739,25 +723,6 @@ router.put('/comments/:classId/:studentId', authenticateToken, requireRole(...ST
 // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• GENERATION â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 /** Resolve the template version for a job/class level: explicit â†’ level match â†’ no-division fallback. */
-async function resolveTemplateVersion(schoolId, reportType, versionId, level = null) {
-  if (versionId) {
-    const v = (await pool.query(
-      `SELECT v.*, t.school_id, t.report_type FROM report_template_versions v
-       JOIN report_card_templates t ON t.id = v.template_id WHERE v.id = $1`, [versionId]
-    )).rows[0];
-    if (v && v.school_id === schoolId) return v;
-    return null;
-  }
-  return (await pool.query(
-    `SELECT v.* FROM report_template_versions v
-     JOIN report_card_templates t ON t.id = v.template_id
-     WHERE t.school_id = $1 AND t.report_type = $2 AND t.is_active AND v.is_active
-       AND ($3::text IS NULL OR lower(t.division) = $3 OR t.division IS NULL OR t.division = '')
-     ORDER BY (t.division IS NULL OR t.division = ''), v.version DESC LIMIT 1`,
-    [schoolId, reportType, level]
-  )).rows[0] || null;
-}
-
 const JOB_STATUS_ORDER = ['calculation_error', 'invalid_marks', 'template_mapping_required', 'missing_marks', 'missing_comments'];
 
 function statusFromIssues(issues, hasUnmapped) {
@@ -885,13 +850,31 @@ router.post('/preview', authenticateToken, requireRole(...STAFF), async (req, re
     const classId = parseInt(req.body?.class_id, 10);
     const studentId = parseInt(req.body?.student_id, 10);
     const periodId = parseInt(req.body?.period_id, 10);
-    if (!classId || !studentId || !periodId) {
-      return res.status(400).json({ error: 'class_id, student_id and period_id are required.' });
+    if (!classId || !studentId) {
+      return res.status(400).json({ error: 'class_id and student_id are required.' });
     }
     const manage = await userCanManageClass(req.user, classId);
     const schoolId = await userSchool(req, res);
-    const period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [periodId])).rows[0];
-    if (!period) return res.status(404).json({ error: 'Reporting period not found.' });
+    let period;
+    if (periodId) {
+      period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [periodId])).rows[0];
+      if (!period) return res.status(404).json({ error: 'Reporting period not found.' });
+    } else {
+      // ad-hoc preview (teacher report modals): report_type + term, no saved period needed
+      const rt = String(req.body?.report_type || '');
+      if (!REPORT_TYPES.has(rt)) return res.status(400).json({ error: 'period_id or report_type is required.' });
+      const clsSchool = (await pool.query(
+        'SELECT t.school_id FROM classes c JOIN users t ON t.id = c.teacher_id WHERE c.id = $1', [classId]
+      )).rows[0]?.school_id;
+      period = {
+        id: 0,
+        report_type: rt,
+        term_label: req.body.term_label || req.body.term || null,
+        academic_year: req.body.academic_year || '',
+        name: 'Preview',
+        school_id: clsSchool || schoolId,
+      };
+    }
     const periodSchool = period.school_id || schoolId;
     if (!manage.ok && !(schoolId && periodSchool === schoolId) && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Not your class.' });
@@ -908,10 +891,28 @@ router.post('/preview', authenticateToken, requireRole(...STAFF), async (req, re
     const cfg = await rd.getGradingConfig(periodSchool);
     const mappings = activeMappings(await loadMappings(version.id));
     const { data } = await rd.buildReportData({ classId, studentId, period, gradingConfig: cfg });
+    if (req.body?.teacher_comment) data.class_teacher_comment = String(req.body.teacher_comment);
     const { buffer, warnings } = generateReportDocx(buf, mappings, version.analysis, data, cfg);
+    res.setHeader('X-Report-Warnings', encodeURIComponent(JSON.stringify(warnings)));
+    if (req.query.format === 'pdf') {
+      // inline preview: render the produced card as PDF (LibreOffice on the server)
+      const tmpDir = path.join(require('os').tmpdir(), `rcprev-${Date.now()}-${studentId}`);
+      fs.mkdirSync(tmpDir, { recursive: true });
+      try {
+        const docxPath = path.join(tmpDir, 'preview.docx');
+        fs.writeFileSync(docxPath, buffer);
+        const pdfPath = await pdfConvert.convertToPdf(docxPath, tmpDir);
+        if (!pdfPath) return res.status(409).json({ error: 'PDF preview unavailable (LibreOffice missing) — download the DOCX instead.' });
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="${safeFileName(data.student_name)}-preview.pdf"`);
+        res.send(fs.readFileSync(pdfPath));
+      } finally {
+        fs.rm(tmpDir, { recursive: true, force: true }, () => {});
+      }
+      return;
+    }
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="${safeFileName(data.student_name)}-preview.docx"`);
-    res.setHeader('X-Report-Warnings', encodeURIComponent(JSON.stringify(warnings)));
     res.send(buffer);
   } catch (e) {
     console.error('[report-cards preview]', e);
