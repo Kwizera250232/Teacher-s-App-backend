@@ -1,4 +1,4 @@
-# AGENTS.md
+ï»¿# AGENTS.md
 
 ## Cursor Cloud specific instructions
 
@@ -151,9 +151,11 @@ After deploy, these must return **401** without a token (not **404**): `POST /ap
 ### Intelligent Report Card Generation (school Word templates)
 
 - Routes: `routes/report_cards.js` mounted at `/api/report-cards` (staff `requireRole('teacher','head_teacher','admin')`, HT/admin for writes).
-- Schema: `lib/reportCardSchema.js` (`ensureReportCardSchema()` at startup) — `report_card_templates`, `report_template_versions`, `report_template_mappings`, `school_grading_configs`, `reporting_periods`, `report_card_jobs`, `generated_report_cards`, `report_card_comments`, `report_card_audit_log`. Tenant isolation via `school_id` on every row.
-- Engine libs: `lib/docxEngine.js` (`{{placeholder}}`, `{{#subjects}}…{{/subjects}}` / `{{#each}}` loops, table-row cloning, label-line fill), `lib/docxTemplateAnalysis.js` (detects placeholders/labels/tables + suggests mappings), `lib/gradingEngine.js` (grade boundaries, CAT/exam weights, annual term weighting; missing marks ? zero), `lib/reportData.js` (per-student snapshot from `cat_marks`/`exam_marks`/`cat_term_sheets`/`midterm_report_settings`), `lib/reportGenerator.js` (job runner + validation), `lib/pdfConvert.js` (LibreOffice `soffice` DOCX?PDF if installed), `lib/reportFields.js` (field vocabulary for the mapping UI).
+- Schema: `lib/reportCardSchema.js` (`ensureReportCardSchema()` at startup) ï¿½ `report_card_templates`, `report_template_versions`, `report_template_mappings`, `school_grading_configs`, `reporting_periods`, `report_card_jobs`, `generated_report_cards`, `report_card_comments`, `report_card_audit_log`. Tenant isolation via `school_id` on every row.
+- Engine libs: `lib/docxEngine.js` (`{{placeholder}}`, `{{#subjects}}ï¿½{{/subjects}}` / `{{#each}}` loops, table-row cloning, label-line fill), `lib/docxTemplateAnalysis.js` (detects placeholders/labels/tables + suggests mappings), `lib/gradingEngine.js` (grade boundaries, CAT/exam weights, annual term weighting; missing marks ? zero), `lib/reportData.js` (per-student snapshot from `cat_marks`/`exam_marks`/`cat_term_sheets`/`midterm_report_settings`), `lib/reportGenerator.js` (job runner + validation), `lib/pdfConvert.js` (LibreOffice `soffice` DOCX?PDF if installed), `lib/reportFields.js` (field vocabulary for the mapping UI).
 - Generated files live OUTSIDE public `/uploads` (storage dirs under the repo root); downloads only via authenticated `GET /reports/:id/download?format=docx|pdf` and `GET /jobs/:id/download.zip|.pdf`.
 - Flow: HT uploads `.docx` per report type (`mid_term`/`end_term`/`yearly`) ? mappings confirmed ? HT creates `reporting_periods` ? staff generate (class/selected students/whole school) ? per-student validation statuses (`ready`, `missing_marks`, `missing_comments`, `invalid_marks`, `calculation_error`, `template_mapping_required`) ? HT approves / approve-exception ? publish ? students `GET /my`, parents `GET /children/:studentId`.
 - Health: `GET /api/health` ? `features.report_cards: true`. PDF availability flag in `GET /dashboard` (`pdf_available`).
 - Engine tests (no DB needed): `node scripts/test-report-cards.js` ? 16 checks.
+- Pin: `archiver ~7.0.1` â€” v8 dropped the callable `archiver('zip')` API and breaks `download.zip`.
+- Headers/footers: docxtemplater renders only `word/document.xml`; scalar `{{field}}` tags in `word/header*.xml`/`word/footer*.xml` are filled by `fillHeaderFooterScalars` in `lib/docxEngine.js` (no loop support there).

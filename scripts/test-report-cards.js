@@ -48,6 +48,22 @@ ok('unknown placeholder renders empty', () => {
   assert(xml.includes('X  Y') || xml.includes('X') && !xml.includes('nonexistent_field'));
 });
 
+ok('header/footer placeholders filled', () => {
+  const zip = new PizZip();
+  zip.file('[Content_Types].xml', `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.footer+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.header+xml"/></Types>`);
+  zip.file('_rels/.rels', `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W}"><w:body>${p('body {{student_name}}')}</w:body></w:document>`);
+  // footer has a run-split placeholder + a normal one
+  zip.file('word/footer1.xml', `<?xml version="1.0"?><w:ftr xmlns:w="${W}"><w:p><w:r><w:t>{{school_</w:t></w:r><w:r><w:t>name}} — {{academic_year}}</w:t></w:r></w:p></w:ftr>`);
+  zip.file('word/header1.xml', `<?xml version="1.0"?><w:hdr xmlns:w="${W}">${p('{{class_name}}')}</w:hdr>`);
+  const out = renderDocx(zip.generate({ type: 'nodebuffer' }), { student_name: 'Aline', school_name: 'INDATWA SCHOOL', academic_year: '2026-2027', class_name: 'P6A' });
+  const z2 = new PizZip(out);
+  const f = z2.file('word/footer1.xml').asText();
+  const h = z2.file('word/header1.xml').asText();
+  assert(f.includes('INDATWA SCHOOL') && f.includes('2026-2027') && !f.includes('{{'), 'footer filled');
+  assert(h.includes('P6A') && !h.includes('{{'), 'header filled');
+});
+
 ok('subject loop repeats table row', () => {
   // docxtemplater row loop: {#items} … {/items} inside the row's cells
   const loopRow = `<w:tr><w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">{{#subjects}}{{subject_name}}</w:t></w:r></w:p></w:tc>${cell('{{marks_obtained}}')}<w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">{{grade}}{{/subjects}}</w:t></w:r></w:p></w:tc></w:tr>`;
