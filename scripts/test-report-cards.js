@@ -4,7 +4,7 @@
  */
 const assert = require('assert');
 const PizZip = require('pizzip');
-const { renderDocx, fillSubjectTable, fillLabels, normalizeEachTags, tableRanges, tableToMatrix } = require('../lib/docxEngine');
+const { renderDocx, fillSubjectTable, fillLabels, normalizeEachTags, tableRanges, tableToMatrix, mergeDocxPages } = require('../lib/docxEngine');
 const { analyzeDocx } = require('../lib/docxTemplateAnalysis');
 const { generateReportDocx, buildRenderData } = require('../lib/reportGenerator');
 const G = require('../lib/gradingEngine');
@@ -144,6 +144,24 @@ ok('detects placeholders + subjects table + labels', () => {
 ok('invalid file rejected', () => {
   const a = analyzeDocx(Buffer.from('not a zip'), 'x.docx');
   assert.strictEqual(a.ok, false);
+});
+
+ok('mergeDocxPages appends back page after page break', () => {
+  const front = makeDocx(p('FRONT {{student_name}}') + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>');
+  const back = makeDocx(p('BACK parent signature') + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>');
+  const merged = mergeDocxPages(front, back);
+  const xml = docText(merged);
+  assert(xml.includes('FRONT {{student_name}}'), 'front content kept');
+  assert(xml.includes('BACK parent signature'), 'back content appended');
+  assert(xml.includes('w:type="page"'), 'page break inserted');
+  assert.strictEqual((xml.match(/<w:sectPr/g) || []).length, 1, 'only one sectPr (front)');
+  assert(xml.indexOf('FRONT') < xml.indexOf('w:type="page"') && xml.indexOf('w:type="page"') < xml.indexOf('BACK'), 'order: front → break → back');
+  // merged output still renders placeholders
+  const out = renderDocx(merged, { student_name: 'Aline' });
+  assert(docText(out).includes('Aline') && !docText(out).includes('{{student_name}}'));
+  // no back content → front returned unchanged
+  const same = mergeDocxPages(front, makeDocx(''));
+  assert.strictEqual(docText(same).includes('BACK'), false);
 });
 
 console.log('— full pipeline —');

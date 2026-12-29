@@ -1,9 +1,9 @@
-/**
- * Report Card Generation System — routes mounted at /api/report-cards.
+﻿/**
+ * Report Card Generation System â€” routes mounted at /api/report-cards.
  *
  * School-owned DOCX templates (mid_term / end_term / yearly), field mapping,
  * grading config, reporting periods, bulk generation jobs, validation,
- * approval → publish workflow, student/parent access.
+ * approval â†’ publish workflow, student/parent access.
  */
 const express = require('express');
 const fs = require('fs');
@@ -14,6 +14,7 @@ const pool = require('../db');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 const { userCanManageClass } = require('../lib/classAccess');
 const { analyzeDocx } = require('../lib/docxTemplateAnalysis');
+const { mergeDocxPages } = require('../lib/docxEngine');
 const { generateReportDocx, reportCardsDir, reportTemplatesDir, safeFileName } = require('../lib/reportGenerator');
 const pdfConvert = require('../lib/pdfConvert');
 const rd = require('../lib/reportData');
@@ -24,9 +25,16 @@ const { mergeConfig, DEFAULT_CONFIG } = require('../lib/gradingEngine');
 const router = express.Router();
 
 const REPORT_TYPES = new Set(['mid_term', 'end_term', 'yearly']);
+const TEMPLATE_LEVELS = new Set(['nursery', 'primary', 'secondary']);
 const STAFF = ['teacher', 'head_teacher', 'admin'];
 
-// ───────────────────────── helpers ─────────────────────────
+/** Normalise a division/level input â†’ 'nursery'|'primary'|'secondary'|null. */
+function normLevel(v) {
+  const s = String(v || '').trim().toLowerCase();
+  return TEMPLATE_LEVELS.has(s) ? s : null;
+}
+
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 function schoolIdOf(req) {
   return req.user?.school_id || null;
@@ -77,7 +85,7 @@ function activeMappings(mappings) {
   return mappings.filter((m) => m.confirmed && m.uclass_field);
 }
 
-/** Classes the user may generate reports for (HT → whole school). */
+/** Classes the user may generate reports for (HT â†’ whole school). */
 async function manageableClasses(user) {
   if ((user.role === 'head_teacher' || user.role === 'admin') && user.school_id) {
     return (await pool.query(
@@ -116,15 +124,18 @@ const templateUpload = multer({
     if (ext !== '.docx') return cb(new Error('Invalid file type. Only .docx (Microsoft Word) templates are supported.'));
     cb(null, true);
   },
-}).single('file');
+}).fields([
+  { name: 'file', maxCount: 1 },      // front page (required)
+  { name: 'file_back', maxCount: 1 }, // back page (optional â€” merged after a page break)
+]);
 
-// ───────────────────────── field vocabulary ─────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ field vocabulary â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 router.get('/fields', authenticateToken, requireRole(...STAFF), (_req, res) => {
   res.json({ scalars: SCALAR_FIELDS, subjects: SUBJECT_FIELDS, terms: TERM_FIELDS });
 });
 
-// ════════════════════════ TEMPLATES ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• TEMPLATES â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/templates', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
@@ -151,33 +162,46 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
   try {
     const schoolId = req.user.school_id;
     if (!schoolId) return res.status(400).json({ error: 'Link a school first.' });
-    if (!req.file) return res.status(400).json({ error: 'A .docx file is required.' });
+    const front = req.files?.file?.[0];
+    const back = req.files?.file_back?.[0] || null;
+    if (!front) return res.status(400).json({ error: 'A front-page .docx file is required.' });
     const reportType = String(req.body.report_type || '');
     if (!REPORT_TYPES.has(reportType)) return res.status(400).json({ error: 'report_type must be mid_term, end_term or yearly.' });
-    const name = String(req.body.name || req.file.originalname.replace(/\.docx$/i, '')).slice(0, 200);
+    const level = normLevel(req.body.division);
+    if (req.body.division && !level) return res.status(400).json({ error: 'Level must be nursery, primary or secondary.' });
+    const name = String(req.body.name || front.originalname.replace(/\.docx$/i, '')).slice(0, 200);
 
-    const buf = fs.readFileSync(req.file.path);
-    const analysis = analyzeDocx(buf, req.file.originalname);
+    let buf = fs.readFileSync(front.path);
+    let fileName = front.originalname;
+    if (back) {
+      try {
+        buf = mergeDocxPages(buf, fs.readFileSync(back.path));
+        fileName = `${front.originalname} + ${back.originalname}`;
+      } catch (_) { /* keep front only */ }
+      try { fs.unlinkSync(back.path); } catch (_) {}
+    }
+    const analysis = analyzeDocx(buf, fileName);
     if (!analysis.ok) {
-      fs.unlinkSync(req.file.path);
+      fs.unlinkSync(front.path);
       return res.status(400).json({ error: analysis.error });
     }
 
     const insT = await pool.query(
       `INSERT INTO report_card_templates (school_id, name, report_type, division, description, created_by)
        VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [schoolId, name, reportType, req.body.division || null, req.body.description || null, req.user.id]
+      [schoolId, name, reportType, level, req.body.description || null, req.user.id]
     );
     const template = insT.rows[0];
 
     const dir = reportTemplatesDir(schoolId, template.id);
     const dest = path.join(dir, 'v1.docx');
-    fs.renameSync(req.file.path, dest);
+    fs.renameSync(front.path, dest);
+    fs.writeFileSync(dest, buf);
 
     const insV = await pool.query(
       `INSERT INTO report_template_versions (template_id, version, file_path, file_name, file_size, analysis, uploaded_by, is_active)
        VALUES ($1,1,$2,$3,$4,$5,$6,TRUE) RETURNING *`,
-      [template.id, dest, req.file.originalname, buf.length, JSON.stringify(analysis), req.user.id]
+      [template.id, dest, fileName, buf.length, JSON.stringify(analysis), req.user.id]
     );
     await seedMappings(insV.rows[0].id, analysis);
     await auditLog({ schoolId, userId: req.user.id, action: 'template_uploaded', entity: 'report_card_templates', entityId: template.id, meta: { name, report_type: reportType } });
@@ -188,7 +212,7 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
   }
 });
 
-/** Auto-seed mappings from analysis: exact placeholder↔field matches confirmed; others pending. */
+/** Auto-seed mappings from analysis: exact placeholderâ†”field matches confirmed; others pending. */
 async function seedMappings(versionId, analysis) {
   const rows = [];
   for (const sug of analysis.suggested_mappings || []) {
@@ -201,7 +225,7 @@ async function seedMappings(versionId, analysis) {
     rows.push([versionId, `__subjects_table:${st.table_index}`, 'subjects', 0.95, true, `table:${st.table_index}`, null]);
     for (const [ci, field] of Object.entries(st.columns || {})) {
       const header = analysis.tables?.[st.table_index]?.preview?.[st.headerRow]?.[ci] || `Column ${Number(ci) + 1}`;
-      rows.push([versionId, `Table ${st.table_index + 1} — "${header}"`, field, 0.9, true, `table:${st.table_index}`, Number(ci)]);
+      rows.push([versionId, `Table ${st.table_index + 1} â€” "${header}"`, field, 0.9, true, `table:${st.table_index}`, Number(ci)]);
     }
   }
   for (const r of rows) {
@@ -237,19 +261,30 @@ router.post('/templates/:id/versions', authenticateToken, requireRole('head_teac
     const { template } = await getTemplateWithVersion(req.params.id);
     if (!template) return res.status(404).json({ error: 'Template not found.' });
     if (!canAdminister(req.user, template.school_id)) return res.status(403).json({ error: 'Not allowed.' });
-    if (!req.file) return res.status(400).json({ error: 'A .docx file is required.' });
-    const buf = fs.readFileSync(req.file.path);
-    const analysis = analyzeDocx(buf, req.file.originalname);
-    if (!analysis.ok) { fs.unlinkSync(req.file.path); return res.status(400).json({ error: analysis.error }); }
+    const front = req.files?.file?.[0];
+    const back = req.files?.file_back?.[0] || null;
+    if (!front) return res.status(400).json({ error: 'A front-page .docx file is required.' });
+    let buf = fs.readFileSync(front.path);
+    let fileName = front.originalname;
+    if (back) {
+      try {
+        buf = mergeDocxPages(buf, fs.readFileSync(back.path));
+        fileName = `${front.originalname} + ${back.originalname}`;
+      } catch (_) { /* keep front only */ }
+      try { fs.unlinkSync(back.path); } catch (_) {}
+    }
+    const analysis = analyzeDocx(buf, fileName);
+    if (!analysis.ok) { fs.unlinkSync(front.path); return res.status(400).json({ error: analysis.error }); }
 
     const nextV = ((await pool.query('SELECT MAX(version) v FROM report_template_versions WHERE template_id = $1', [template.id])).rows[0].v || 0) + 1;
     const dir = reportTemplatesDir(template.school_id, template.id);
     const dest = path.join(dir, `v${nextV}.docx`);
-    fs.renameSync(req.file.path, dest);
+    fs.renameSync(front.path, dest);
+    fs.writeFileSync(dest, buf);
     const insV = await pool.query(
       `INSERT INTO report_template_versions (template_id, version, file_path, file_name, file_size, analysis, uploaded_by, is_active)
        VALUES ($1,$2,$3,$4,$5,$6,$7,FALSE) RETURNING *`,
-      [template.id, nextV, dest, req.file.originalname, buf.length, JSON.stringify(analysis), req.user.id]
+      [template.id, nextV, dest, fileName, buf.length, JSON.stringify(analysis), req.user.id]
     );
     await seedMappings(insV.rows[0].id, analysis);
     await auditLog({ schoolId: template.school_id, userId: req.user.id, action: 'template_version_uploaded', entity: 'report_template_versions', entityId: insV.rows[0].id, meta: { template_id: template.id, version: nextV } });
@@ -411,7 +446,7 @@ router.post('/templates/:id/preview', authenticateToken, requireRole(...STAFF), 
   }
 });
 
-// ════════════════════════ GRADING CONFIG ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• GRADING CONFIG â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/grading-config', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
@@ -451,7 +486,85 @@ router.put('/grading-config', authenticateToken, requireRole('head_teacher', 'ad
   }
 });
 
-// ════════════════════════ REPORTING PERIODS ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• LEVEL SUBJECTS (per Nursery/Primary/Secondary) â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+
+router.get('/level-subjects', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const schoolId = await userSchool(req, res);
+    if (!schoolId) return res.json({ subjects: [] });
+    const rows = (await pool.query(
+      'SELECT * FROM report_level_subjects WHERE school_id = $1 ORDER BY level, sort_order, id', [schoolId]
+    )).rows;
+    res.json({ subjects: rows });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+router.post('/level-subjects', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const schoolId = await userSchool(req, res);
+    if (!schoolId) return res.status(400).json({ error: 'No school associated with your account.' });
+    const b = req.body || {};
+    const level = String(b.level || '').trim().toLowerCase();
+    const subject = String(b.subject_name || b.subject || '').trim();
+    const maxMarks = parseFloat(b.max_marks);
+    if (!TEMPLATE_LEVELS.has(level)) return res.status(400).json({ error: `Level must be one of: ${[...TEMPLATE_LEVELS].join(', ')}.` });
+    if (!subject) return res.status(400).json({ error: 'Subject name is required.' });
+    if (!Number.isFinite(maxMarks) || maxMarks <= 0) return res.status(400).json({ error: 'Maximum marks must be a positive number.' });
+    const maxSort = (await pool.query(
+      'SELECT COALESCE(MAX(sort_order), -1) + 1 n FROM report_level_subjects WHERE school_id=$1 AND level=$2',
+      [schoolId, level]
+    )).rows[0].n;
+    const ins = await pool.query(
+      `INSERT INTO report_level_subjects (school_id, level, subject_name, max_marks, sort_order)
+       VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (school_id, level, subject_name) DO UPDATE SET max_marks=$4 RETURNING *`,
+      [schoolId, level, subject, maxMarks, b.sort_order ?? maxSort]
+    );
+    await auditLog({ schoolId, userId: req.user.id, action: 'level_subject_saved', entity: 'report_level_subjects', entityId: ins.rows[0].id });
+    res.json({ ok: true, subject: ins.rows[0] });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+router.put('/level-subjects/:id', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const schoolId = await userSchool(req, res);
+    if (!schoolId) return res.status(400).json({ error: 'No school associated with your account.' });
+    const b = req.body || {};
+    const row = (await pool.query(
+      `UPDATE report_level_subjects SET subject_name=COALESCE($3,subject_name), max_marks=COALESCE($4,max_marks),
+              sort_order=COALESCE($5,sort_order)
+       WHERE id=$1 AND school_id=$2 RETURNING *`,
+      [req.params.id, schoolId, (b.subject_name || b.subject) ? String(b.subject_name || b.subject).trim() : null,
+       b.max_marks != null ? parseFloat(b.max_marks) : null,
+       b.sort_order != null ? parseInt(b.sort_order, 10) : null]
+    )).rows[0];
+    if (!row) return res.status(404).json({ error: 'Subject not found.' });
+    res.json({ ok: true, subject: row });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+router.delete('/level-subjects/:id', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const schoolId = await userSchool(req, res);
+    if (!schoolId) return res.status(400).json({ error: 'No school associated with your account.' });
+    const row = (await pool.query(
+      'DELETE FROM report_level_subjects WHERE id=$1 AND school_id=$2 RETURNING id', [req.params.id, schoolId]
+    )).rows[0];
+    if (!row) return res.status(404).json({ error: 'Subject not found.' });
+    await auditLog({ schoolId, userId: req.user.id, action: 'level_subject_deleted', entity: 'report_level_subjects', entityId: parseInt(req.params.id, 10) });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• REPORTING PERIODS â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/periods', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
@@ -521,7 +634,7 @@ router.delete('/periods/:id', authenticateToken, requireRole('head_teacher', 'ad
   }
 });
 
-// ════════════════════════ CLASSES (for pickers) ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• CLASSES (for pickers) â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/classes', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
@@ -545,7 +658,7 @@ router.get('/classes/:classId/roster', authenticateToken, requireRole(...STAFF),
   }
 });
 
-// ════════════════════════ COMMENTS / CONDUCT / ATTENDANCE ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• COMMENTS / CONDUCT / ATTENDANCE â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/comments', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
@@ -619,10 +732,10 @@ router.put('/comments/:classId/:studentId', authenticateToken, requireRole(...ST
   }
 });
 
-// ════════════════════════ GENERATION ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• GENERATION â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-/** Resolve the template version for a job: explicit → school's active for period's type. */
-async function resolveTemplateVersion(schoolId, reportType, versionId) {
+/** Resolve the template version for a job/class level: explicit â†’ level match â†’ no-division fallback. */
+async function resolveTemplateVersion(schoolId, reportType, versionId, level = null) {
   if (versionId) {
     const v = (await pool.query(
       `SELECT v.*, t.school_id, t.report_type FROM report_template_versions v
@@ -635,7 +748,9 @@ async function resolveTemplateVersion(schoolId, reportType, versionId) {
     `SELECT v.* FROM report_template_versions v
      JOIN report_card_templates t ON t.id = v.template_id
      WHERE t.school_id = $1 AND t.report_type = $2 AND t.is_active AND v.is_active
-     ORDER BY v.version DESC LIMIT 1`, [schoolId, reportType]
+       AND ($3::text IS NULL OR lower(t.division) = $3 OR t.division IS NULL OR t.division = '')
+     ORDER BY (t.division IS NULL OR t.division = ''), v.version DESC LIMIT 1`,
+    [schoolId, reportType, level]
   )).rows[0] || null;
 }
 
@@ -659,25 +774,38 @@ async function runJob(jobId) {
     await pool.query(`UPDATE report_card_jobs SET status='running' WHERE id=$1`, [jobId]);
     const period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [job.period_id])).rows[0];
     const cfg = await rd.getGradingConfig(job.school_id);
-    const version = job.template_version_id
+    const CANONICAL = new Set(require('../lib/reportFields').FIELD_KEYS);
+    const forcedVersion = job.template_version_id
       ? (await pool.query('SELECT * FROM report_template_versions WHERE id = $1', [job.template_version_id])).rows[0]
       : null;
-    const templateBuf = version ? versionBuffer(version) : null;
-    const mappings = version ? activeMappings(await loadMappings(version.id)) : [];
-    const analysis = version?.analysis || null;
 
-    // placeholders with no mapping → template_mapping_required flag
-    const phNames = new Set((analysis?.placeholders || []));
-    const loopNames = new Set((analysis?.loops || []));
-    const mappedPh = new Set(mappings.map((m) => m.doc_field));
-    const CANONICAL = new Set(require('../lib/reportFields').FIELD_KEYS);
-    const unmappedPlaceholders = [...phNames].filter(
-      (p) => !mappedPh.has(p) && !loopNames.has(p) && !CANONICAL.has(p)
-    );
+    // per-level template context (cached by version id) â€” explicit job version wins
+    const ctxCache = new Map();
+    const ctxFor = async (classLevel) => {
+      const v = forcedVersion || await resolveTemplateVersion(job.school_id, period.report_type, null, classLevel);
+      if (!v) return null;
+      if (!ctxCache.has(v.id)) {
+        const mappings = activeMappings(await loadMappings(v.id));
+        const analysis = v.analysis || null;
+        const phNames = new Set(analysis?.placeholders || []);
+        const loopNames = new Set(analysis?.loops || []);
+        const mappedPh = new Set(mappings.map((m) => m.doc_field));
+        const unmappedPlaceholders = [...phNames].filter(
+          (p) => !mappedPh.has(p) && !loopNames.has(p) && !CANONICAL.has(p)
+        );
+        ctxCache.set(v.id, { version: v, buf: versionBuffer(v), mappings, analysis, unmappedPlaceholders });
+      }
+      return ctxCache.get(v.id);
+    };
 
     let done = 0; let failed = 0;
     for (const classId of job.class_ids) {
-      const { subjects } = await rd.subjectsForClass(classId);
+      const { subjects, levelKey } = await rd.subjectsForClass(classId);
+      const ctx = await ctxFor(levelKey);
+      const templateBuf = ctx?.buf || null;
+      const mappings = ctx?.mappings || [];
+      const analysis = ctx?.analysis || null;
+      const unmappedPlaceholders = ctx?.unmappedPlaceholders || [];
       const position = cfg.show_position
         ? await rd.classPositions({ classId, period, gradingConfig: cfg, subjects })
         : { pos: {}, size: 0 };
@@ -697,6 +825,10 @@ async function runJob(jobId) {
           if (unmappedPlaceholders.length) {
             issues.push({ code: 'template_mapping_required', message: `Unmapped placeholders: ${unmappedPlaceholders.join(', ')}` });
           }
+          if (!ctx) {
+            status = 'template_mapping_required';
+            issues.push({ code: 'template_mapping_required', message: `No active ${period.report_type} template for level '${levelKey || 'unknown'}'.` });
+          }
           let docxPath = null; let pdfPath = null;
           if (templateBuf) {
             const { buffer, warnings } = generateReportDocx(templateBuf, mappings, analysis, data, cfg);
@@ -714,7 +846,7 @@ async function runJob(jobId) {
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
              ON CONFLICT (job_id, student_id) DO UPDATE SET
                docx_path=$7, pdf_path=$8, status=$9, validation=$10, data_snapshot=$11, created_at=NOW()`,
-            [jobId, job.school_id, period.id, classId, stu.id, version?.id || null,
+            [jobId, job.school_id, period.id, classId, stu.id, ctx?.version?.id || null,
              docxPath, pdfPath, status, JSON.stringify(issues), JSON.stringify(data)]
           );
           done += 1;
@@ -725,7 +857,7 @@ async function runJob(jobId) {
                (job_id, school_id, period_id, class_id, student_id, template_version_id, status, validation)
              VALUES ($1,$2,$3,$4,$5,$6,'failed',$7)
              ON CONFLICT (job_id, student_id) DO UPDATE SET status='failed', validation=$7`,
-            [jobId, job.school_id, job.period_id, classId, stu.id, job.template_version_id,
+            [jobId, job.school_id, job.period_id, classId, stu.id, ctx?.version?.id || job.template_version_id,
              JSON.stringify([{ code: 'calculation_error', message: e.message }])]
           );
           failed += 1;
@@ -772,6 +904,7 @@ router.post('/generate', authenticateToken, requireRole(...STAFF), async (req, r
       if (foreign.length) return res.status(403).json({ error: 'Some classes do not belong to this school.' });
     }
 
+    // explicit version is forced for all classes; without one each class resolves by its level
     const version = await resolveTemplateVersion(schoolId, period.report_type, b.template_version_id);
     if (!version) {
       return res.status(400).json({ error: `No active ${period.report_type} template for this school. Upload one in the Template Manager.` });
@@ -786,7 +919,7 @@ router.post('/generate', authenticateToken, requireRole(...STAFF), async (req, r
     const job = (await pool.query(
       `INSERT INTO report_card_jobs (school_id, period_id, template_version_id, class_ids, status, total, options, requested_by)
        VALUES ($1,$2,$3,$4,'queued',$5,$6,$7) RETURNING *`,
-      [schoolId, periodId, version.id, classIds, total, JSON.stringify({ student_ids: studentIds }), req.user.id]
+      [schoolId, periodId, b.template_version_id ? version.id : null, classIds, total, JSON.stringify({ student_ids: studentIds }), req.user.id]
     )).rows[0];
     await auditLog({ schoolId, userId: req.user.id, action: 'job_created', entity: 'report_card_jobs', entityId: job.id, meta: { classIds, period: period.name, type: period.report_type } });
     setImmediate(() => runJob(job.id));
@@ -889,7 +1022,7 @@ router.get('/jobs/:id/download.zip', authenticateToken, requireRole(...STAFF), a
   }
 });
 
-// One combined PDF (requires pdf files — LibreOffice must be on the server)
+// One combined PDF (requires pdf files â€” LibreOffice must be on the server)
 router.get('/jobs/:id/download.pdf', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
     const job = await getJobChecked(req, res);
@@ -899,7 +1032,7 @@ router.get('/jobs/:id/download.pdf', authenticateToken, requireRole(...STAFF), a
        WHERE g.job_id = $1 AND g.pdf_path IS NOT NULL ORDER BY u.name`, [job.id]
     )).rows;
     if (!reports.length) {
-      return res.status(409).json({ error: 'No PDF files — PDF conversion needs LibreOffice (soffice) installed on the server. Download the DOCX zip instead.' });
+      return res.status(409).json({ error: 'No PDF files â€” PDF conversion needs LibreOffice (soffice) installed on the server. Download the DOCX zip instead.' });
     }
     const { PDFDocument } = require('pdf-lib');
     const merged = await PDFDocument.create();
@@ -920,7 +1053,7 @@ router.get('/jobs/:id/download.pdf', authenticateToken, requireRole(...STAFF), a
   }
 });
 
-// bulk approve → publish
+// bulk approve â†’ publish
 router.post('/jobs/:id/approve-all', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
   try {
     const job = await getJobChecked(req, res);
@@ -951,7 +1084,7 @@ router.post('/jobs/:id/publish', authenticateToken, requireRole('head_teacher', 
   }
 });
 
-// ════════════════════════ GENERATED REPORTS ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• GENERATED REPORTS â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/reports', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
@@ -1106,19 +1239,19 @@ router.post('/reports/:id/unpublish', authenticateToken, requireRole('head_teach
   }
 });
 
-// regenerate one report (after mark corrections) — reuses its job's period+template
+// regenerate one report (after mark corrections) â€” reuses its job's period+template
 router.post('/reports/:id/regenerate', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
     const g = await getReportChecked(req, res);
     if (!g) return;
     const period = (await pool.query('SELECT * FROM reporting_periods WHERE id = $1', [g.period_id])).rows[0];
     const cfg = await rd.getGradingConfig(g.school_id);
+    const { subjects, levelKey } = await rd.subjectsForClass(g.class_id);
     const version = g.template_version_id
       ? (await pool.query('SELECT * FROM report_template_versions WHERE id = $1', [g.template_version_id])).rows[0]
-      : null;
+      : await resolveTemplateVersion(g.school_id, period.report_type, null, levelKey);
     const templateBuf = version ? versionBuffer(version) : null;
     const mappings = version ? activeMappings(await loadMappings(version.id)) : [];
-    const { subjects } = await rd.subjectsForClass(g.class_id);
     const position = cfg.show_position
       ? await rd.classPositions({ classId: g.class_id, period, gradingConfig: cfg, subjects })
       : { pos: {}, size: 0 };
@@ -1149,7 +1282,7 @@ router.post('/reports/:id/regenerate', authenticateToken, requireRole(...STAFF),
   }
 });
 
-// ════════════════════════ STUDENT / PARENT ACCESS ════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• STUDENT / PARENT ACCESS â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 router.get('/my', authenticateToken, requireRole('student'), async (req, res) => {
   try {
