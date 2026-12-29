@@ -354,6 +354,15 @@ ok('Term 2 report: each term in its own columns, MAX holds the maximum', () => {
   assert.strictEqual(T[4][0][1], '2026-2027', 'repeated label on the back page filled');
 });
 
+ok('no marks and no school year: the card keeps its own blanks', () => {
+  const T = fillTermCard({
+    current_term: 1, term_averages: {}, academic_year: '',
+    subjects: [{ subject_name: 'English', out_of: null, maximum_marks: 100, percentage: null, term1: null, term2: null, term3: null, period: null, annual: null }],
+  });
+  assert.strictEqual(T[1][2][1], '_____', 'no invented maximum');
+  assert.strictEqual(T[0][0][1], '____');
+});
+
 ok('card subjects come from the uploaded card', () => {
   assert.deepStrictEqual(printedSubjects(termCard, analyzeDocx(termCard, 't.docx')), ['English', 'Social Studies & Religious Education']);
 });
