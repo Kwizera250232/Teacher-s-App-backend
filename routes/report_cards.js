@@ -89,14 +89,16 @@ function activeMappings(mappings) {
 async function manageableClasses(user) {
   if ((user.role === 'head_teacher' || user.role === 'admin') && user.school_id) {
     return (await pool.query(
-      `SELECT c.id, c.name, c.subject, c.class_code, t.name AS teacher_name
+      `SELECT c.id, c.name, c.subject, c.class_code, t.name AS teacher_name,
+              (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id) AS student_count
        FROM classes c JOIN users t ON t.id = c.teacher_id
        WHERE t.school_id = $1 OR c.teacher_id = $2
        ORDER BY c.name`, [user.school_id, user.id]
     )).rows;
   }
   return (await pool.query(
-    `SELECT c.id, c.name, c.subject, c.class_code, t.name AS teacher_name
+    `SELECT c.id, c.name, c.subject, c.class_code, t.name AS teacher_name,
+            (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id) AS student_count
      FROM classes c JOIN users t ON t.id = c.teacher_id
      WHERE c.teacher_id = $1 OR EXISTS (SELECT 1 FROM class_co_teachers ct WHERE ct.class_id = c.id AND ct.teacher_id = $1)
      ORDER BY c.name`, [user.id]
