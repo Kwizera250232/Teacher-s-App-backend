@@ -208,11 +208,12 @@ router.post('/templates', authenticateToken, requireRole('head_teacher', 'admin'
   }
 });
 
-/** Auto-seed mappings from analysis: exact placeholderâ†”field matches confirmed; others pending. */
+/** Auto-seed mappings from analysis: suggestions at 0.7+ confirmed — the head
+ *  teacher can still correct any mapping in Templates → Fields. */
 async function seedMappings(versionId, analysis) {
   const rows = [];
   for (const sug of analysis.suggested_mappings || []) {
-    const confirmed = sug.confidence >= 0.9 && !!sug.suggested_field;
+    const confirmed = sug.confidence >= 0.7 && !!sug.suggested_field;
     rows.push([versionId, sug.doc_field, sug.suggested_field || null, sug.confidence || 0, confirmed, sug.context || null, null]);
   }
   // subjects-table column mappings
@@ -456,6 +457,49 @@ router.post('/templates/:id/preview', authenticateToken, requireRole(...STAFF), 
 });
 
 // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• GRADING CONFIG â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+
+// ═══ SCHOOL DETAILS — set once by the head teacher, filled into every card ═══
+
+router.get('/school-details', authenticateToken, requireRole(...STAFF), async (req, res) => {
+  try {
+    const schoolId = await userSchool(req, res);
+    if (!schoolId) return res.json({ details: {} });
+    const details = await rd.schoolDetails(schoolId);
+    const school = (await pool.query('SELECT name, district FROM schools WHERE id = $1', [schoolId])).rows[0] || {};
+    res.json({
+      details: {
+        school_name: details.school_name || school.name || '',
+        district: details.district || school.district || '',
+        academic_year: details.academic_year || '',
+        logo: details.logo || '',
+      },
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+router.put('/school-details', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    if (!schoolId) return res.status(400).json({ error: 'Link a school first.' });
+    const b = req.body || {};
+    const logo = String(b.logo || '');
+    if (logo.length > 600 * 1024) return res.status(400).json({ error: 'Logo is too large (max ~450 KB image).' });
+    await pool.query(
+      `INSERT INTO school_report_details (school_id, school_name, district, academic_year, logo, updated_by, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,NOW())
+       ON CONFLICT (school_id) DO UPDATE SET
+         school_name=$2, district=$3, academic_year=$4, logo=$5, updated_by=$6, updated_at=NOW()`,
+      [schoolId, String(b.school_name || '').slice(0, 200), String(b.district || '').slice(0, 120),
+       String(b.academic_year || '').slice(0, 20), logo, req.user.id]
+    );
+    await auditLog({ schoolId, userId: req.user.id, action: 'school_details_updated', entity: 'school_report_details', entityId: schoolId });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
 
 router.get('/grading-config', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
