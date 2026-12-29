@@ -146,6 +146,21 @@ ok('invalid file rejected', () => {
   assert.strictEqual(a.ok, false);
 });
 
+ok('rendered output has no empty <w:t> nodes (Word repair fix)', () => {
+  const buf = makeDocx(p('{{empty_a}}') + p('x{{empty_b}}y') + p('{{empty_c}}{{empty_d}}'));
+  const out = renderDocx(buf, { empty_a: '', empty_b: '', empty_c: '', empty_d: '' });
+  const xml = docText(out);
+  assert(!/<w:t\/>/.test(xml), 'no self-closed <w:t/>');
+  assert(!/<w:t\b[^>]*><\/w:t>/.test(xml), 'no empty <w:t ..></w:t>');
+});
+
+ok('inline drawings get wp:docPr inserted when missing', () => {
+  const inline = `<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="10" cy="10"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="u"/></a:graphic></wp:inline></w:drawing></w:r>`;
+  const buf = makeDocx(`<w:p>${inline}</w:p>${p('{{student_name}}')}`);
+  const out = renderDocx(buf, { student_name: 'X' });
+  assert(docText(out).includes('<wp:docPr'), 'docPr inserted');
+});
+
 ok('mergeDocxPages appends back page after page break', () => {
   const front = makeDocx(p('FRONT {{student_name}}') + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>');
   const back = makeDocx(p('BACK parent signature') + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>');
