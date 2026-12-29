@@ -198,7 +198,7 @@ async function seedMappings(versionId, analysis) {
   // subjects-table column mappings
   if (analysis.subjects_table) {
     const st = analysis.subjects_table;
-    rows.push([versionId, `__subjects_table:${st.table_index}`, 'subjects', 0.95, true, `table:${st.table_index}`]);
+    rows.push([versionId, `__subjects_table:${st.table_index}`, 'subjects', 0.95, true, `table:${st.table_index}`, null]);
     for (const [ci, field] of Object.entries(st.columns || {})) {
       const header = analysis.tables?.[st.table_index]?.preview?.[st.headerRow]?.[ci] || `Column ${Number(ci) + 1}`;
       rows.push([versionId, `Table ${st.table_index + 1} — "${header}"`, field, 0.9, true, `table:${st.table_index}`, Number(ci)]);
