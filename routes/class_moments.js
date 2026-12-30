@@ -451,15 +451,17 @@ router.get('/:id/comments', authenticateToken, async (req, res) => {
       return res.status(403).json({ error: 'Forbidden.' });
     }
     const rows = await pool.query(
-      `SELECT cc.id, cc.body, cc.created_at, cc.user_id,
+      `SELECT cc.id, cc.body, cc.created_at, cc.user_id, cc.parent_id,
+              (SELECT COUNT(*)::int FROM class_moment_comment_likes l WHERE l.comment_id = cc.id) AS like_count,
+              EXISTS(SELECT 1 FROM class_moment_comment_likes l WHERE l.comment_id = cc.id AND l.user_id = $2) AS liked,
               u.name AS user_name, u.role AS user_role, COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS user_avatar_path
        FROM class_moment_comments cc
        JOIN users u ON u.id = cc.user_id
        LEFT JOIN user_profiles p ON p.user_id = u.id
        WHERE cc.moment_id = $1
        ORDER BY cc.created_at ASC
-       LIMIT 200`,
-      [momentId]
+       LIMIT 500`,
+      [momentId, req.user.id]
     );
     res.json(rows.rows);
   } catch (err) {
@@ -486,11 +488,21 @@ router.post('/:id/comments', authenticateToken, async (req, res) => {
     if (!access.ok && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Forbidden.' });
     }
+    // Replies: single level, Facebook-style — a reply to a reply nests under the top comment
+    let parentId = momentIdNum(req.body?.parent_id);
+    if (parentId) {
+      const p = await pool.query(
+        'SELECT id, parent_id FROM class_moment_comments WHERE id = $1 AND moment_id = $2',
+        [parentId, momentId]
+      );
+      if (!p.rows.length) return res.status(400).json({ error: 'Comment you are replying to was not found.' });
+      parentId = p.rows[0].parent_id || p.rows[0].id;
+    }
     const ins = await pool.query(
-      `INSERT INTO class_moment_comments (moment_id, user_id, body) VALUES ($1,$2,$3) RETURNING *`,
-      [momentId, req.user.id, body]
+      `INSERT INTO class_moment_comments (moment_id, user_id, body, parent_id) VALUES ($1,$2,$3,$4) RETURNING *`,
+      [momentId, req.user.id, body, parentId]
     );
-    const c = ins.rows[0];
+    const c = { ...ins.rows[0], like_count: 0, liked: false };
     const meta = await pool.query(
       `SELECT u.name AS user_name, u.role AS user_role, COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS user_avatar_path
        FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id WHERE u.id = $1`,
@@ -499,6 +511,51 @@ router.post('/:id/comments', authenticateToken, async (req, res) => {
     res.status(201).json({ ...c, ...(meta.rows[0] || {}) });
   } catch (err) {
     console.error('[class_moments/comment]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+/** Like / unlike a comment — anyone who can see the moment */
+router.post('/comments/:commentId/like', authenticateToken, async (req, res) => {
+  const commentId = parseInt(req.params.commentId, 10);
+  if (!commentId) return res.status(400).json({ error: 'Invalid comment.' });
+  if (!REACT_ROLES.has(req.user.role)) {
+    return res.status(403).json({ error: 'Reactions are not available for your account.' });
+  }
+  try {
+    const row = await pool.query(
+      `SELECT cc.id, m.class_id, m.school_wide, m.school_id
+       FROM class_moment_comments cc JOIN class_moments m ON m.id = cc.moment_id
+       WHERE cc.id = $1`,
+      [commentId]
+    );
+    if (!row.rows.length) return res.status(404).json({ error: 'Not found.' });
+    const access = await userCanSeeMoment(req.user, row.rows[0]);
+    if (!access.ok && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden.' });
+    }
+    const existing = await pool.query(
+      'SELECT id FROM class_moment_comment_likes WHERE comment_id = $1 AND user_id = $2',
+      [commentId, req.user.id]
+    );
+    let liked;
+    if (existing.rows.length) {
+      await pool.query('DELETE FROM class_moment_comment_likes WHERE id = $1', [existing.rows[0].id]);
+      liked = false;
+    } else {
+      await pool.query(
+        'INSERT INTO class_moment_comment_likes (comment_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
+        [commentId, req.user.id]
+      );
+      liked = true;
+    }
+    const count = await pool.query(
+      'SELECT COUNT(*)::int AS n FROM class_moment_comment_likes WHERE comment_id = $1',
+      [commentId]
+    );
+    res.json({ liked, like_count: count.rows[0].n });
+  } catch (err) {
+    console.error('[class_moments/comment like]', err);
     res.status(500).json({ error: 'Internal server error.' });
   }
 });
