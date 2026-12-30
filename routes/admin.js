@@ -7,6 +7,15 @@ const { authenticateToken, requireRole } = require('../middleware/auth');
 const { ensureStudentSharesModerationColumns } = require('../lib/studentSharesSchema');
 const { ensureQuizShareSchema } = require('../lib/quizShares');
 const { persistLoginEmailDomain } = require('../lib/schoolDomain');
+const { getConfig, requestToPay, getPaymentStatus, normalizePhone } = require('../lib/mtnMomo');
+const {
+  ensureSubscriptionSchema,
+  getSchoolSubscription,
+  schoolStudentCount,
+  STUDENT_TIER_LIMIT,
+  PRICE_STANDARD_RWF,
+  PRICE_LARGE_RWF,
+} = require('../lib/subscription');
 
 function schoolDomainFromName(name) {
   const slug = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1173,6 +1182,204 @@ router.get('/guests/:id/marks', ...adminOnly, async (req, res) => {
     res.json({ guest: guest.rows[0], attempts: attempts.rows });
   } catch (err) {
     console.error('[admin/guests/:id/marks]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// ── SCHOOL SUBSCRIPTION (UCLASS Premium — one plan, all features) ─────────
+
+const SUBSCRIPTION_FEATURES = [
+  'Mid-term, Term I, Term II and Term III report cards',
+  'School attendance cockpit + month calendar + dropout alerts',
+  'Staff analytics + smart leave inbox',
+  'Staff roll call',
+  'School-wide Showcase posts to every parent',
+  'Students can even study at home with UCLASS — supported by their teachers',
+];
+
+/** Resolve which school a subscription request is about (HT: own school; admin: ?school_id). */
+function subSchoolId(req) {
+  if (req.user.role === 'admin' && req.query.school_id) {
+    return parseInt(req.query.school_id, 10) || null;
+  }
+  return req.user.school_id || null;
+}
+
+// GET /subscription — the school's plan status + computed price (HT account + paywall card)
+router.get('/subscription', authenticateToken, requireRole('head_teacher', 'admin', 'teacher'), async (req, res) => {
+  try {
+    await ensureSubscriptionSchema();
+    const schoolId = subSchoolId(req);
+    if (!schoolId) return res.status(400).json({ error: 'Link a school first.' });
+    const sub = await getSchoolSubscription(schoolId);
+    if (!sub.exists) return res.status(404).json({ error: 'School not found.' });
+    res.json({ ...sub, features: SUBSCRIPTION_FEATURES, momo_ready: getConfig().configured });
+  } catch (err) {
+    console.error('[subscription get]', err.message);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// POST /subscription/pay — HT initiates MTN MoMo request-to-pay for the yearly plan
+router.post('/subscription/pay', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+  try {
+    await ensureSubscriptionSchema();
+    const schoolId = subSchoolId(req);
+    if (!schoolId) return res.status(400).json({ error: 'Link a school first.' });
+    const sub = await getSchoolSubscription(schoolId);
+    if (!sub.exists) return res.status(404).json({ error: 'School not found.' });
+
+    const phone = String(req.body.phone || '');
+    try { normalizePhone(phone); } catch (e) { return res.status(400).json({ error: e.message }); }
+
+    const cfg = getConfig();
+    let referenceId, status, mode;
+    if (cfg.configured) {
+      const result = await requestToPay({
+        phone,
+        amount: sub.price_rwf,
+        payerMessage: `UClass Premium - ${sub.school_name || 'School'} (1 year)`,
+        payeeNote: 'UClass school subscription',
+      });
+      referenceId = result.referenceId;
+      status = result.status;
+      mode = cfg.live ? 'live' : 'sandbox';
+    } else {
+      referenceId = `demo-${crypto.randomBytes(8).toString('hex')}`;
+      status = 'SUCCESSFUL';
+      mode = 'demo';
+    }
+
+    const periodEnd = new Date(Date.now() + 365 * 86400000);
+    await pool.query(
+      `INSERT INTO school_subscription_payments
+         (school_id, payer_user_id, phone, amount_rwf, reference_id, status, mode, paid_at, period_end)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [schoolId, req.user.id, phone, sub.price_rwf, referenceId, status, mode,
+       status === 'SUCCESSFUL' ? new Date() : null,
+       status === 'SUCCESSFUL' ? periodEnd : null]
+    );
+
+    if (status === 'SUCCESSFUL') {
+      await pool.query(
+        `UPDATE schools SET plan = 'premium',
+           paid_until = GREATEST(COALESCE(paid_until, CURRENT_DATE), CURRENT_DATE) + INTERVAL '1 year'
+         WHERE id = $1`,
+        [schoolId]
+      );
+    }
+
+    res.status(202).json({
+      reference_id: referenceId,
+      amount: sub.price_rwf,
+      status,
+      mode,
+      demo: !cfg.configured,
+      message: cfg.configured
+        ? 'Check your phone and approve the MTN MoMo payment, then tap "Check status".'
+        : 'Demo mode: recorded as paid (configure MTN keys for real payments).',
+    });
+  } catch (err) {
+    console.error('[subscription pay]', err.message);
+    res.status(502).json({ error: err.message || 'Payment request failed.' });
+  }
+});
+
+// GET /subscription/pay-status/:referenceId — poll MTN; on SUCCESSFUL extend the plan
+router.get('/subscription/pay-status/:referenceId', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+  try {
+    await ensureSubscriptionSchema();
+    const schoolId = subSchoolId(req);
+    const row = (await pool.query(
+      'SELECT * FROM school_subscription_payments WHERE reference_id = $1 AND school_id = $2',
+      [req.params.referenceId, schoolId]
+    )).rows[0];
+    if (!row) return res.status(404).json({ error: 'Payment not found.' });
+
+    if (row.status === 'SUCCESSFUL' || row.status === 'FAILED' || row.mode === 'demo') {
+      const sub = await getSchoolSubscription(schoolId);
+      return res.json({ status: row.status, reference_id: row.reference_id, subscription: sub });
+    }
+
+    const cfg = getConfig();
+    if (!cfg.configured) return res.json({ status: row.status, reference_id: row.reference_id });
+
+    const mtn = await getPaymentStatus(row.reference_id);
+    const status = mtn.status || row.status;
+    if (status !== row.status) {
+      if (status === 'SUCCESSFUL') {
+        // Renewals stack: add a year on top of any remaining paid time
+        await pool.query(
+          `UPDATE schools SET plan = 'premium',
+             paid_until = GREATEST(COALESCE(paid_until, CURRENT_DATE), CURRENT_DATE) + INTERVAL '1 year'
+           WHERE id = $1`,
+          [row.school_id]
+        );
+        const school = (await pool.query('SELECT paid_until FROM schools WHERE id = $1', [row.school_id])).rows[0];
+        await pool.query(
+          `UPDATE school_subscription_payments SET status = 'SUCCESSFUL', paid_at = NOW(), period_end = $1 WHERE id = $2`,
+          [school?.paid_until || null, row.id]
+        );
+      } else {
+        await pool.query('UPDATE school_subscription_payments SET status = $1 WHERE id = $2', [status, row.id]);
+      }
+    }
+    const sub = await getSchoolSubscription(schoolId);
+    res.json({ status, reference_id: row.reference_id, subscription: sub });
+  } catch (err) {
+    console.error('[subscription pay-status]', err.message);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// PUT /schools/:id/subscription — admin activates/extends a school after bank transfer or pilot
+router.put('/schools/:id/subscription', ...adminOnly, async (req, res) => {
+  try {
+    await ensureSubscriptionSchema();
+    const schoolId = parseInt(req.params.id, 10);
+    const plan = req.body.plan === 'premium' ? 'premium' : 'free';
+    const paidUntil = req.body.paid_until || null;
+    await pool.query(
+      'UPDATE schools SET plan = $1, paid_until = $2 WHERE id = $3',
+      [plan, plan === 'premium' ? paidUntil : null, schoolId]
+    );
+    if (req.body.note || req.body.amount_rwf) {
+      await pool.query(
+        `INSERT INTO school_subscription_payments
+           (school_id, payer_user_id, phone, amount_rwf, reference_id, status, mode, paid_at, period_end)
+         VALUES ($1,$2,$3,$4,$5,'SUCCESSFUL','manual',NOW(),$6)`,
+        [schoolId, req.user.id, String(req.body.phone || ''), Math.round(Number(req.body.amount_rwf) || 0),
+         `manual-${crypto.randomBytes(8).toString('hex')}`, paidUntil]
+      );
+    }
+    res.json(await getSchoolSubscription(schoolId));
+  } catch (err) {
+    console.error('[subscription admin set]', err.message);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// GET /subscriptions/schools — admin list: every school's plan, expiry, size, price
+router.get('/subscriptions/schools', ...adminOnly, async (req, res) => {
+  try {
+    await ensureSubscriptionSchema();
+    const rows = (await pool.query(`
+      SELECT s.id, s.name, s.plan, s.paid_until,
+        (SELECT COUNT(*)::int FROM class_members m
+          JOIN classes c ON c.id = m.class_id
+          JOIN users t ON t.id = c.teacher_id
+          WHERE t.school_id = s.id) AS student_count,
+        (SELECT COUNT(*)::int FROM users u
+          WHERE u.school_id = s.id AND u.role IN ('teacher','head_teacher')) AS staff_count
+      FROM schools s ORDER BY s.created_at DESC
+    `)).rows;
+    res.json(rows.map((r) => ({
+      ...r,
+      student_count: r.student_count || 0,
+      price_rwf: (r.student_count || 0) >= STUDENT_TIER_LIMIT ? PRICE_LARGE_RWF : PRICE_STANDARD_RWF,
+    })));
+  } catch (err) {
+    console.error('[subscription schools]', err.message);
     res.status(500).json({ error: 'Internal server error.' });
   }
 });

@@ -12,6 +12,7 @@ const multer = require('multer');
 const archiver = require('archiver');
 const pool = require('../db');
 const { authenticateToken, requireRole } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../lib/subscription');
 const { userCanManageClass } = require('../lib/classAccess');
 const { analyzeDocx } = require('../lib/docxTemplateAnalysis');
 const { mergeDocxPages } = require('../lib/docxEngine');
@@ -25,6 +26,15 @@ const { versionBuffer, loadMappings, activeMappings, resolveTemplateVersion, car
 const { seedMappings } = require('../lib/templateMappings');
 
 const router = express.Router();
+
+// Premium gate: writes (template/period/config management, generation,
+// approve/publish) need an active school subscription. GETs stay open so
+// expired schools keep read/download access and students + parents never
+// lose already-published report cards.
+router.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') return next();
+  return authenticateToken(req, res, () => requireActiveSubscription(req, res, next));
+});
 
 const REPORT_TYPES = new Set(['mid_term', 'end_term', 'yearly']);
 const TEMPLATE_TYPES = new Set([...REPORT_TYPES, 'all']);

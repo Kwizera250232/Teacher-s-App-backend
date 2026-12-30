@@ -13,6 +13,7 @@ const {
 } = require('../lib/classMomentReactions');
 const { classIdsForUser } = require('../lib/classMomentsAccess');
 const { discoverMomentsForUser, resolveSchoolIdForUser } = require('../lib/classMomentsDiscover');
+const { getSchoolSubscription } = require('../lib/subscription');
 const {
   ensureClassMomentSharesSchema,
   newShareToken,
@@ -316,6 +317,14 @@ router.post('/', authenticateToken, momentPhotosMiddleware(), async (req, res) =
       const sid = await resolveSchoolIdForUser(req.user);
       if (!sid) return res.status(400).json({ error: 'Link a school first to post school-wide moments.' });
       req.user.school_id = sid;
+      const sub = await getSchoolSubscription(sid);
+      if (!sub.active && req.user.role !== 'admin') {
+        return res.status(402).json({
+          error: 'School-wide posts need an active UCLASS Premium subscription.',
+          subscription_required: true,
+          subscription: sub,
+        });
+      }
       const sn = await pool.query('SELECT name FROM schools WHERE id = $1', [sid]);
       schoolName = sn.rows[0]?.name || 'the school';
     } else {

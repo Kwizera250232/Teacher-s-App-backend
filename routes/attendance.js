@@ -1,6 +1,7 @@
-const express = require('express');
+﻿const express = require('express');
 const pool = require('../db');
 const { authenticateToken, requireRole } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../lib/subscription');
 const { ensureAttendanceSchema } = require('../lib/attendanceSchema');
 const { LEAVE_TYPES, analyzeLeaveRequest } = require('../lib/leaveAnalysis');
 const { userCanManageClass } = require('../lib/classAccess');
@@ -57,7 +58,7 @@ async function notifyAbsents({ cls, date, studentIds, teacher }) {
 
 /* ------------------------------ student roll ------------------------------ */
 
-// GET /class/:classId/roll?date=YYYY-MM-DD — roster + marks for that day
+// GET /class/:classId/roll?date=YYYY-MM-DD â€” roster + marks for that day
 router.get('/class/:classId/roll', authenticateToken, async (req, res) => {
   try {
     const classId = Number(req.params.classId);
@@ -109,7 +110,7 @@ router.get('/class/:classId/roll', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /class/:classId/roll — { date, note, records: [{ student_id, status, note }] }
+// POST /class/:classId/roll â€” { date, note, records: [{ student_id, status, note }] }
 router.post('/class/:classId/roll', authenticateToken, async (req, res) => {
   try {
     const classId = Number(req.params.classId);
@@ -127,7 +128,7 @@ router.post('/class/:classId/roll', authenticateToken, async (req, res) => {
       [classId, date, req.user.id, req.body.note || null]
     )).rows[0];
 
-    // statuses before this save — parents are only alerted on a NEW absence
+    // statuses before this save â€” parents are only alerted on a NEW absence
     const before = Object.fromEntries(
       (await pool.query('SELECT student_id, status FROM attendance_records WHERE session_id = $1', [session.id]))
         .rows.map((r) => [r.student_id, r.status])
@@ -157,7 +158,7 @@ router.post('/class/:classId/roll', authenticateToken, async (req, res) => {
   }
 });
 
-// GET /class/:classId/summary — per-student totals + daily history for the term
+// GET /class/:classId/summary â€” per-student totals + daily history for the term
 router.get('/class/:classId/summary', authenticateToken, async (req, res) => {
   try {
     const classId = Number(req.params.classId);
@@ -212,7 +213,7 @@ router.get('/class/:classId/summary', authenticateToken, async (req, res) => {
 
 /* ------------------------------ departures ------------------------------ */
 
-// POST /members/:memberId/depart — student left for another school
+// POST /members/:memberId/depart â€” student left for another school
 router.post('/members/:memberId/depart', authenticateToken, async (req, res) => {
   try {
     const member = (await pool.query(
@@ -234,7 +235,7 @@ router.post('/members/:memberId/depart', authenticateToken, async (req, res) => 
   }
 });
 
-// POST /members/:memberId/return — undo a departure (student came back)
+// POST /members/:memberId/return â€” undo a departure (student came back)
 router.post('/members/:memberId/return', authenticateToken, async (req, res) => {
   try {
     const member = (await pool.query(
@@ -256,7 +257,7 @@ router.post('/members/:memberId/return', authenticateToken, async (req, res) => 
   }
 });
 
-// GET /class/:classId/departed — students who left this class
+// GET /class/:classId/departed â€” students who left this class
 router.get('/class/:classId/departed', authenticateToken, async (req, res) => {
   try {
     const classId = Number(req.params.classId);
@@ -294,8 +295,8 @@ function htOnly(req, res) {
   return true;
 }
 
-// GET /school/overview?date= — per-class attendance today + at-risk students
-router.get('/school/overview', authenticateToken, async (req, res) => {
+// GET /school/overview?date= â€” per-class attendance today + at-risk students
+router.get('/school/overview', authenticateToken, requireActiveSubscription, async (req, res) => {
   try {
     if (!htOnly(req, res)) return;
     const date = isDate(req.query.date) ? req.query.date : today();
@@ -345,8 +346,8 @@ router.get('/school/overview', authenticateToken, async (req, res) => {
   }
 });
 
-// GET /school/month?month=YYYY-MM — per-day school totals for the HT calendar
-router.get('/school/month', authenticateToken, async (req, res) => {
+// GET /school/month?month=YYYY-MM â€” per-day school totals for the HT calendar
+router.get('/school/month', authenticateToken, requireActiveSubscription, async (req, res) => {
   try {
     if (!htOnly(req, res)) return;
     const month = /^\d{4}-\d{2}$/.test(req.query.month || '') ? `${req.query.month}-01` : null;
@@ -379,8 +380,8 @@ router.get('/school/month', authenticateToken, async (req, res) => {
   }
 });
 
-// GET /staff/roll?date= — school's staff + marks for the day
-router.get('/staff/roll', authenticateToken, async (req, res) => {
+// GET /staff/roll?date= â€” school's staff + marks for the day
+router.get('/staff/roll', authenticateToken, requireActiveSubscription, async (req, res) => {
   try {
     if (!htOnly(req, res)) return;
     const date = isDate(req.query.date) ? req.query.date : today();
@@ -408,8 +409,8 @@ router.get('/staff/roll', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /staff/roll — { date, records: [{ staff_id, status, note }] }
-router.post('/staff/roll', authenticateToken, async (req, res) => {
+// POST /staff/roll â€” { date, records: [{ staff_id, status, note }] }
+router.post('/staff/roll', authenticateToken, requireActiveSubscription, async (req, res) => {
   try {
     if (!htOnly(req, res)) return;
     const date = isDate(req.body.date) ? req.body.date : today();
@@ -441,7 +442,7 @@ router.post('/staff/roll', authenticateToken, async (req, res) => {
 
 /* ------------------------------- leave requests ------------------------------- */
 
-// GET /leave/context — the teacher's own classes (for "lessons I will miss" picker)
+// GET /leave/context â€” the teacher's own classes (for "lessons I will miss" picker)
 router.get('/leave/context', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   try {
     const mine = (await pool.query(
@@ -458,7 +459,7 @@ router.get('/leave/context', authenticateToken, requireRole('teacher', 'head_tea
   }
 });
 
-// POST /leave — teacher asks for leave { from_date, to_date, leave_type, reason, affected_class_ids }
+// POST /leave â€” teacher asks for leave { from_date, to_date, leave_type, reason, affected_class_ids }
 router.post('/leave', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   try {
     const { from_date, to_date, reason } = req.body || {};
@@ -472,7 +473,7 @@ router.post('/leave', authenticateToken, requireRole('teacher', 'head_teacher'),
       req.body.reason = LEAVE_TYPES[leaveType].label;
     }
 
-    // classes the teacher says they will miss — validated against what they teach
+    // classes the teacher says they will miss â€” validated against what they teach
     const affected = [];
     const ids = Array.isArray(req.body.affected_class_ids) ? req.body.affected_class_ids.map(Number).filter(Boolean) : [];
     if (ids.length) {
@@ -504,7 +505,7 @@ router.post('/leave', authenticateToken, requireRole('teacher', 'head_teacher'),
           userId: h.id,
           type: 'leave_request',
           title: `Leave request from ${req.user.name || 'a teacher'}`,
-          body: `${from_date} → ${to_date}: ${String(reason).slice(0, 200)}`,
+          body: `${from_date} â†’ ${to_date}: ${String(reason).slice(0, 200)}`,
           payload: { url: '/head-teacher/dashboard?tab=attendance', leave_id: row.id },
         }).catch(() => {});
       }
@@ -516,8 +517,8 @@ router.post('/leave', authenticateToken, requireRole('teacher', 'head_teacher'),
   }
 });
 
-// GET /leave/analytics?period=month|term|year — HT: per-teacher leave intelligence
-router.get('/leave/analytics', authenticateToken, async (req, res) => {
+// GET /leave/analytics?period=month|term|year â€” HT: per-teacher leave intelligence
+router.get('/leave/analytics', authenticateToken, requireActiveSubscription, async (req, res) => {
   try {
     if (!htOnly(req, res)) return;
     const period = ['month', 'term', 'year'].includes(req.query.period) ? req.query.period : 'term';
@@ -572,10 +573,10 @@ router.get('/leave/analytics', authenticateToken, async (req, res) => {
         attendancePct !== null && attendancePct >= 95 ? `present ${attendancePct}% of the time` :
         retro === 0 ? 'always asks in advance' :
         leaveDays <= 3 ? 'low leave use' : 'keeps requests short';
-      const klass = score >= 85 ? { id: 'rock_solid', label: '⭐ Rock solid' }
-        : score >= 70 ? { id: 'reliable', label: '✅ Reliable' }
-        : score >= 50 ? { id: 'watch', label: '👀 Watch closely' }
-        : { id: 'attention', label: '⚠ Attention needed' };
+      const klass = score >= 85 ? { id: 'rock_solid', label: 'â­ Rock solid' }
+        : score >= 70 ? { id: 'reliable', label: 'âœ… Reliable' }
+        : score >= 50 ? { id: 'watch', label: 'ðŸ‘€ Watch closely' }
+        : { id: 'attention', label: 'âš  Attention needed' };
 
       return {
         teacher_id: t.id, name: t.name, role: t.role,
@@ -600,7 +601,7 @@ router.get('/leave/analytics', authenticateToken, async (req, res) => {
   }
 });
 
-// GET /leave/mine — teacher's own requests
+// GET /leave/mine â€” teacher's own requests
 router.get('/leave/mine', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   try {
     const rows = (await pool.query(
@@ -616,8 +617,8 @@ router.get('/leave/mine', authenticateToken, requireRole('teacher', 'head_teache
   }
 });
 
-// GET /leave/inbox — HT: school's leave requests
-router.get('/leave/inbox', authenticateToken, async (req, res) => {
+// GET /leave/inbox â€” HT: school's leave requests
+router.get('/leave/inbox', authenticateToken, requireActiveSubscription, async (req, res) => {
   try {
     if (!htOnly(req, res)) return;
     const rows = (await pool.query(
@@ -641,8 +642,8 @@ router.get('/leave/inbox', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /leave/:id/decide — HT: { action: 'approved'|'rejected'|'explanation', note }
-router.post('/leave/:id/decide', authenticateToken, async (req, res) => {
+// POST /leave/:id/decide â€” HT: { action: 'approved'|'rejected'|'explanation', note }
+router.post('/leave/:id/decide', authenticateToken, requireActiveSubscription, async (req, res) => {
   try {
     if (!htOnly(req, res)) return;
     const action = String(req.body.action || '');
@@ -669,7 +670,7 @@ router.post('/leave/:id/decide', authenticateToken, async (req, res) => {
       userId: lr.teacher_id,
       type: 'leave_decision',
       title: titles[action],
-      body: `${lr.from_date} → ${lr.to_date}${note ? `: ${note}` : ''}`,
+      body: `${lr.from_date} â†’ ${lr.to_date}${note ? `: ${note}` : ''}`,
       payload: { url: '/teacher/dashboard?tab=leave', leave_id: lr.id },
     }).catch(() => {});
     res.json({ ok: true, status });
@@ -679,7 +680,7 @@ router.post('/leave/:id/decide', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /leave/:id/reply — teacher answers an explanation request { message }
+// POST /leave/:id/reply â€” teacher answers an explanation request { message }
 router.post('/leave/:id/reply', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   try {
     const lr = (await pool.query(

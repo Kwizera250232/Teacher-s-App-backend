@@ -287,6 +287,7 @@ app.listen(PORT, () => {
   require('./lib/alumniSchema').ensureAlumniSchema(require('./db')).catch((e) => console.error('[startup] alumni schema:', e.message));
   require('./lib/classPaymentsSchema').ensureClassPaymentsSchema().catch((e) => console.error('[startup] class payments schema:', e.message));
   require('./lib/reportCardSchema').ensureReportCardTables().catch((e) => console.error('[startup] report cards schema:', e.message));
+  require('./lib/subscription').ensureSubscriptionSchema().catch((e) => console.error('[startup] subscription schema:', e.message));
   const pool = require('./db');
   const { migrateSchoolLoginDomains } = require('./lib/schoolDomain');
   migrateSchoolLoginDomains(pool).catch((e) => console.error('[startup] school login domains:', e.message));

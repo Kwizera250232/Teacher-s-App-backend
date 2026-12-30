@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const pool = require('../db');
 const { authenticateToken, requireRole } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../lib/subscription');
 const { userCanManageClass } = require('../lib/classAccess');
 const { insertParentNotification, resolveParentRecipients } = require('../lib/parentHub');
 const { maybeEmailParent } = require('../lib/parentNotifyEmail');
@@ -388,7 +389,7 @@ router.get('/school-term', authenticateToken, requireRole('teacher', 'head_teach
 });
 
 // PUT /school-term — the HT declares the school's current term once (1-6)
-router.put('/school-term', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+router.put('/school-term', authenticateToken, requireRole('head_teacher', 'admin'), requireActiveSubscription, async (req, res) => {
   try {
     const term = Number(req.body?.term);
     if (!Number.isInteger(term) || term < 1 || term > 6) {
@@ -2270,7 +2271,7 @@ router.post('/:classId/endterm-report/submit', authenticateToken, requireRole('t
 
 // GET /reports-progress — live marks-entry progress per class: how far each teacher
 // is with CAT marks and EXAM marks for every term (drives the HT dashboard %).
-router.get('/reports-progress', authenticateToken, requireRole('head_teacher'), async (req, res) => {
+router.get('/reports-progress', authenticateToken, requireRole('head_teacher'), requireActiveSubscription, async (req, res) => {
   try {
     const schoolId = req.user.school_id;
     if (!schoolId) return res.json({ classes: [] });
