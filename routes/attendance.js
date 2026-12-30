@@ -2,6 +2,7 @@ const express = require('express');
 const pool = require('../db');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 const { ensureAttendanceSchema } = require('../lib/attendanceSchema');
+const { LEAVE_TYPES, analyzeLeaveRequest } = require('../lib/leaveAnalysis');
 const { userCanManageClass } = require('../lib/classAccess');
 const { insertUserNotification } = require('../lib/classMomentNotify');
 const { insertParentNotification } = require('../lib/parentHub');
@@ -406,21 +407,57 @@ router.post('/staff/roll', authenticateToken, async (req, res) => {
 
 /* ------------------------------- leave requests ------------------------------- */
 
-// POST /leave — teacher asks for leave { from_date, to_date, reason }
+// GET /leave/context — the teacher's own classes (for "lessons I will miss" picker)
+router.get('/leave/context', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
+  try {
+    const mine = (await pool.query(
+      `SELECT id, name FROM classes WHERE teacher_id = $1 ORDER BY name`, [req.user.id]
+    )).rows;
+    const co = (await pool.query(
+      `SELECT c.id, c.name FROM class_co_teachers ct JOIN classes c ON c.id = ct.class_id
+       WHERE ct.teacher_id = $1 ORDER BY c.name`, [req.user.id]
+    )).rows;
+    res.json({ classes: [...mine, ...co] });
+  } catch (err) {
+    console.error('[attendance/leave context]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// POST /leave — teacher asks for leave { from_date, to_date, leave_type, reason, affected_class_ids }
 router.post('/leave', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   try {
     const { from_date, to_date, reason } = req.body || {};
     if (!isDate(from_date) || !isDate(to_date)) return res.status(400).json({ error: 'from_date and to_date (YYYY-MM-DD) are required.' });
     if (to_date < from_date) return res.status(400).json({ error: 'to_date must not be before from_date.' });
-    if (!reason || !String(reason).trim()) return res.status(400).json({ error: 'A reason is required.' });
+    const leaveType = LEAVE_TYPES[req.body.leave_type] ? req.body.leave_type : 'other';
+    if (leaveType === 'other' && (!reason || !String(reason).trim())) {
+      return res.status(400).json({ error: 'Please write the reason when you choose "Other".' });
+    }
+    if (!reason || !String(reason).trim()) {
+      req.body.reason = LEAVE_TYPES[leaveType].label;
+    }
+
+    // classes the teacher says they will miss — validated against what they teach
+    const affected = [];
+    const ids = Array.isArray(req.body.affected_class_ids) ? req.body.affected_class_ids.map(Number).filter(Boolean) : [];
+    if (ids.length) {
+      const owned = await pool.query(
+        `SELECT c.id, c.name FROM classes c
+         LEFT JOIN class_co_teachers ct ON ct.class_id = c.id AND ct.teacher_id = $2
+         WHERE c.id = ANY($1::int[]) AND (c.teacher_id = $2 OR ct.teacher_id = $2)`,
+        [ids, req.user.id]
+      );
+      for (const r of owned.rows) affected.push({ id: r.id, name: r.name });
+    }
 
     const row = (await pool.query(
-      `INSERT INTO leave_requests (school_id, teacher_id, from_date, to_date, reason, messages)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      `INSERT INTO leave_requests (school_id, teacher_id, from_date, to_date, reason, leave_type, affected_classes, messages)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [
         req.user.school_id || null, req.user.id, from_date, to_date,
-        String(reason).slice(0, 2000),
-        JSON.stringify([{ by: 'teacher', text: String(reason).slice(0, 2000), at: new Date().toISOString() }]),
+        String(req.body.reason).slice(0, 2000), leaveType, JSON.stringify(affected),
+        JSON.stringify([{ by: 'teacher', text: String(req.body.reason).slice(0, 2000), at: new Date().toISOString() }]),
       ]
     )).rows[0];
 
@@ -475,6 +512,10 @@ router.get('/leave/inbox', authenticateToken, async (req, res) => {
        LIMIT 100`,
       [req.user.school_id]
     )).rows;
+    const todayStr = today();
+    for (const r of rows) {
+      try { r.ai = await analyzeLeaveRequest(r, todayStr); } catch { r.ai = null; }
+    }
     res.json({ requests: rows });
   } catch (err) {
     console.error('[attendance/leave inbox]', err);
