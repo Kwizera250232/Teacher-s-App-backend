@@ -898,7 +898,7 @@ router.get('/card-subjects', authenticateToken, requireRole(...STAFF), async (re
       classId, studentId, schoolId, period: { id: 0, report_type: reportType, term_label: term, academic_year: '' },
     });
     const hasSheet = reportType === 'yearly' || Boolean(await rd.sheetForTerm(classId, term));
-    res.json({ template: out?.template || null, subjects: out?.subjects || [], has_sheet: hasSheet });
+    res.json({ template: out?.template || null, subjects: out?.subjects || [], has_sheet: hasSheet, weights: out?.weights || null, summary: out?.summary || null });
   } catch (e) {
     console.error('[report-cards card-subjects]', e);
     res.status(500).json({ error: 'Could not read the report card.' });

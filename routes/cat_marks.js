@@ -12,6 +12,7 @@ const { resolveFrontendUrl, buildParentInvitePath } = require('../lib/frontendUr
 const { createUploadFields, getUploadsRoot } = require('../lib/uploads');
 const r2 = require('../lib/r2');
 const { renderCardForStudent, hasActiveCard } = require('../lib/reportRender');
+const { sendMail } = require('../lib/optionalMailer');
 const { sheetForTerm: reportTermSheet, numberedSheets } = require('../lib/reportData');
 
 const router = express.Router();
@@ -2284,6 +2285,103 @@ router.get('/reports-progress', authenticateToken, requireRole('head_teacher'), 
   } catch (err) {
     console.error('[reports progress]', err.message);
     res.status(500).json({ error: 'Could not load marks progress.' });
+  }
+});
+
+// GET /reports-parents — every student grouped by class with the parent contact the
+// teacher recorded (Weekly Reports) plus linked parent accounts — HT's parents directory
+router.get('/reports-parents', authenticateToken, requireRole('head_teacher'), async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    if (!schoolId) return res.json({ classes: [] });
+    const classes = (await pool.query(
+      `SELECT c.id, c.name FROM classes c JOIN users t ON t.id = c.teacher_id
+       WHERE t.school_id = $1 ORDER BY c.name`, [schoolId]
+    )).rows;
+    if (!classes.length) return res.json({ classes: [] });
+    const ids = classes.map((c) => c.id);
+    const students = await pool.query(
+      `SELECT cm.class_id, u.id AS student_id, u.name AS student_name, cm.parent_email,
+              (SELECT json_agg(json_build_object('id', p.id, 'name', p.name, 'email', p.email))
+               FROM parent_children pc JOIN users p ON p.id = pc.parent_id
+               WHERE pc.student_id = u.id) AS parents
+       FROM class_members cm JOIN users u ON u.id = cm.student_id
+       WHERE cm.class_id = ANY($1::int[]) ORDER BY u.name`, [ids]
+    );
+    res.json({
+      classes: classes.map((c) => ({
+        class_id: c.id, class_name: c.name,
+        students: students.rows.filter((s) => s.class_id === c.id).map((s) => ({
+          student_id: s.student_id, name: s.student_name,
+          parent_email: s.parent_email || '', parents: s.parents || [],
+        })),
+      })),
+    });
+  } catch (err) {
+    console.error('[reports parents]', err.message);
+    res.status(500).json({ error: 'Could not load the parents list.' });
+  }
+});
+
+// POST /reports-parents/message — HT messages parents: whole school, one class, or one
+// student's parents. Emails the saved parent_email and notifies linked parent accounts.
+router.post('/reports-parents/message', authenticateToken, requireRole('head_teacher'), async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    const { scope, class_id, student_id, subject, message } = req.body || {};
+    const text = String(message || '').trim();
+    if (!text) return res.status(400).json({ error: 'Write the message first.' });
+    const subjectLine = String(subject || '').trim() || 'Message from the school';
+
+    let targets = [];
+    if (scope === 'student' && student_id) {
+      targets = (await pool.query(
+        `SELECT cm.class_id, u.id AS student_id, u.name AS student_name, cm.parent_email
+         FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE u.id = $1`, [student_id]
+      )).rows;
+    } else if (scope === 'class' && class_id) {
+      targets = (await pool.query(
+        `SELECT cm.class_id, u.id AS student_id, u.name AS student_name, cm.parent_email
+         FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1`, [class_id]
+      )).rows;
+    } else if (scope === 'all') {
+      targets = (await pool.query(
+        `SELECT cm.class_id, u.id AS student_id, u.name AS student_name, cm.parent_email
+         FROM class_members cm JOIN users u ON u.id = cm.student_id
+         JOIN classes c ON c.id = cm.class_id JOIN users t ON t.id = c.teacher_id
+         WHERE t.school_id = $1`, [schoolId]
+      )).rows;
+    } else {
+      return res.status(400).json({ error: 'Choose who to message: the whole school, one class, or one student.' });
+    }
+    if (!targets.length) return res.status(404).json({ error: 'No students found for that choice.' });
+
+    const school = (await pool.query('SELECT name FROM schools WHERE id = $1', [schoolId])).rows[0];
+    let emailed = 0; let notified = 0; let noContact = 0;
+    for (const t of targets) {
+      const parents = await resolveParentRecipients({ senderId: req.user.id, senderRole: 'head_teacher', studentId: t.student_id });
+      const title = `${subjectLine} — ${t.student_name}`;
+      const body = `${text}\n\n— ${school?.name || 'School'} (${new Date().toISOString().slice(0, 10)})`;
+      for (const p of parents) {
+        try {
+          await insertParentNotification({
+            parentId: p.id, studentId: t.student_id, senderId: req.user.id,
+            type: 'ht_message', title, body, payload: { scope },
+          });
+          notified += 1;
+        } catch { /* notification best-effort */ }
+      }
+      const emails = [...new Set([t.parent_email, ...parents.map((p) => p.email)].map((e) => String(e || '').trim().toLowerCase()).filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)))];
+      for (const to of emails) {
+        const r = await sendMail({ to, subject: title, text: body, html: `<div style="font-family:Arial,sans-serif;max-width:560px;"><p>${escHtml(body).replace(/\n/g, '<br/>')}</p></div>` });
+        if (r?.sent) emailed += 1;
+      }
+      if (!emails.length && !parents.length) noContact += 1;
+    }
+    res.json({ ok: true, students: targets.length, emailed, notified, no_contact: noContact });
+  } catch (err) {
+    console.error('[reports parents message]', err.message);
+    res.status(500).json({ error: 'Could not send the message right now.' });
   }
 });
 
