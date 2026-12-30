@@ -5,14 +5,14 @@ const { authenticateToken } = require('../middleware/auth');
 const { userCanManageClass, userCanAccessClass } = require('../lib/classAccess');
 const { ensureClassMomentsSchema } = require('../lib/classMomentsSchema');
 const { momentPhotosMiddleware } = require('../lib/momentUpload');
-const { notifyClassMomentPublished } = require('../lib/classMomentNotify');
+const { notifyClassMomentPublished, notifySchoolMomentPublished } = require('../lib/classMomentNotify');
 const {
   attachReactionsToMoments,
   setMomentReaction,
   momentIdNum,
 } = require('../lib/classMomentReactions');
 const { classIdsForUser } = require('../lib/classMomentsAccess');
-const { discoverMomentsForUser } = require('../lib/classMomentsDiscover');
+const { discoverMomentsForUser, resolveSchoolIdForUser } = require('../lib/classMomentsDiscover');
 const {
   ensureClassMomentSharesSchema,
   newShareToken,
@@ -41,10 +41,12 @@ function momentSelectSql(extraWhere = '', extraParams = []) {
                ) ORDER BY i.sort_order, i.id)
                 FROM class_moment_images i WHERE i.moment_id = m.id),
                '[]'::json
-             ) AS images
+             ) AS images,
+             (SELECT COUNT(*)::int FROM class_moment_comments cc
+              WHERE cc.moment_id = m.id) AS comment_count
       FROM class_moments m
       JOIN users u ON u.id = m.teacher_id
-      JOIN classes c ON c.id = m.class_id
+      LEFT JOIN classes c ON c.id = m.class_id
       LEFT JOIN user_profiles p ON p.user_id = u.id
       ${extraWhere}
       ORDER BY m.published_at DESC
@@ -53,37 +55,45 @@ function momentSelectSql(extraWhere = '', extraParams = []) {
   };
 }
 
+/** Read access: class moments need class access; school-wide moments need same school. */
+async function userCanSeeMoment(user, moment) {
+  if (moment.school_wide) {
+    const sid = await resolveSchoolIdForUser(user);
+    return { ok: !!sid && sid === moment.school_id };
+  }
+  return userCanAccessClass(user, moment.class_id);
+}
+
 ensureClassMomentSharesSchema().catch((e) => console.error('[class_moment_shares] schema:', e.message));
 
 /** GET featured preview for home cards */
 router.get('/preview', authenticateToken, async (req, res) => {
   try {
     const classIds = await classIdsForUser(req.user);
-    if (!classIds.length) {
+    const schoolId = await resolveSchoolIdForUser(req.user);
+    if (!classIds.length && !schoolId) {
       return res.json({ today_count: 0, latest: null, unread: 0 });
     }
+    const scope = 'WHERE (m.class_id = ANY($1::int[]) OR (m.school_wide AND m.school_id = $2))';
+    const scopeParams = [classIds, schoolId];
     const today = await pool.query(
-      `SELECT COUNT(*)::int AS n FROM class_moments
-       WHERE class_id = ANY($1::int[])
-         AND published_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC')`,
-      [classIds]
+      `SELECT COUNT(*)::int AS n FROM class_moments m
+       ${scope} AND m.published_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC')`,
+      scopeParams
     );
-    const latestQ = momentSelectSql(
-      'WHERE m.class_id = ANY($1::int[])',
-      [classIds]
-    );
-    const latest = await pool.query(`${latestQ.sql} LIMIT 1`, [classIds]);
+    const latestQ = momentSelectSql(scope, scopeParams);
+    const latest = await pool.query(`${latestQ.sql} LIMIT 1`, scopeParams);
 
     let unread = 0;
     if (req.user.role === 'student') {
       const ur = await pool.query(
         `SELECT COUNT(*)::int AS n FROM class_moments m
-         WHERE m.class_id = ANY($1::int[])
+         ${scope}
            AND NOT EXISTS (
              SELECT 1 FROM class_moment_reads r
-             WHERE r.moment_id = m.id AND r.user_id = $2
+             WHERE r.moment_id = m.id AND r.user_id = $3
            )`,
-        [classIds, req.user.id]
+        [classIds, schoolId, req.user.id]
       );
       unread = ur.rows[0]?.n || 0;
     } else if (req.user.role === 'parent') {
@@ -110,7 +120,8 @@ router.get('/preview', authenticateToken, async (req, res) => {
 router.get('/feed', authenticateToken, async (req, res) => {
   try {
     let classIds = await classIdsForUser(req.user);
-    if (!classIds.length) return res.json([]);
+    const schoolId = await resolveSchoolIdForUser(req.user);
+    if (!classIds.length && !schoolId) return res.json([]);
 
     const filterClassId = parseInt(req.query.class_id, 10);
     if (filterClassId && classIds.includes(filterClassId)) {
@@ -118,8 +129,9 @@ router.get('/feed', authenticateToken, async (req, res) => {
     }
 
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 40, 1), 80);
-    const q = momentSelectSql('WHERE m.class_id = ANY($1::int[])', [classIds]);
-    const rows = await pool.query(`${q.sql} LIMIT ${limit}`, [classIds]);
+    const scope = 'WHERE (m.class_id = ANY($1::int[]) OR (m.school_wide AND m.school_id = $2))';
+    const q = momentSelectSql(scope, [classIds, schoolId]);
+    const rows = await pool.query(`${q.sql} LIMIT ${limit}`, [classIds, schoolId]);
     const withReactions = await attachReactionsToMoments(rows.rows, req.user.id);
     res.json(withReactions);
   } catch (err) {
@@ -163,12 +175,12 @@ router.get('/shared-feed', authenticateToken, async (req, res) => {
               ) AS images
        FROM class_moment_shares s
        JOIN class_moments m ON m.id = s.moment_id
-       JOIN classes c ON c.id = m.class_id
+       LEFT JOIN classes c ON c.id = m.class_id
        JOIN users u ON u.id = m.teacher_id
        JOIN users sh ON sh.id = s.sharer_id
        LEFT JOIN user_profiles p ON p.user_id = sh.id
-       JOIN users tc ON tc.id = c.teacher_id
-       WHERE tc.school_id = $1
+       LEFT JOIN users tc ON tc.id = c.teacher_id
+       WHERE COALESCE(m.school_id, tc.school_id) = $1
        ORDER BY s.created_at DESC
        LIMIT ${limit}`,
       [schoolId]
@@ -189,10 +201,10 @@ router.post('/:id/react', authenticateToken, async (req, res) => {
   }
   try {
     await ensureClassMomentsSchema();
-    const row = await pool.query('SELECT id, class_id FROM class_moments WHERE id = $1', [momentId]);
+    const row = await pool.query('SELECT id, class_id, school_wide, school_id FROM class_moments WHERE id = $1', [momentId]);
     if (!row.rows.length) return res.status(404).json({ error: 'Not found.' });
     const moment = row.rows[0];
-    const access = await userCanAccessClass(req.user, moment.class_id);
+    const access = await userCanSeeMoment(req.user, moment);
     if (!access.ok && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Forbidden.' });
     }
@@ -219,7 +231,7 @@ router.post('/:id/share', authenticateToken, async (req, res) => {
     const row = await pool.query(q.sql, [momentId]);
     if (!row.rows.length) return res.status(404).json({ error: 'Not found.' });
     const moment = row.rows[0];
-    const access = await userCanAccessClass(req.user, moment.class_id);
+    const access = await userCanSeeMoment(req.user, moment);
     if (!access.ok && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Forbidden.' });
     }
@@ -261,7 +273,7 @@ router.get('/:id', authenticateToken, async (req, res) => {
     const row = await pool.query(q.sql, [momentId]);
     if (!row.rows.length) return res.status(404).json({ error: 'Not found.' });
     const moment = row.rows[0];
-    const access = await userCanAccessClass(req.user, moment.class_id);
+    const access = await userCanSeeMoment(req.user, moment);
     if (!access.ok && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Forbidden.' });
     }
@@ -284,8 +296,9 @@ router.get('/:id', authenticateToken, async (req, res) => {
 router.post('/', authenticateToken, momentPhotosMiddleware(), async (req, res) => {
   try {
     const classId = parseInt(req.body.class_id, 10);
+    const schoolWide = req.body.school_wide === '1' || req.body.school_wide === 'true' || req.body.school_wide === true;
     const description = String(req.body.description || '').trim();
-    if (!classId) return res.status(400).json({ error: 'Select a class.' });
+    if (!classId && !schoolWide) return res.status(400).json({ error: 'Select a class.' });
     if (!description || description.length < 3) {
       return res.status(400).json({ error: 'Write a short description (at least 3 characters).' });
     }
@@ -293,15 +306,29 @@ router.post('/', authenticateToken, momentPhotosMiddleware(), async (req, res) =
       return res.status(400).json({ error: 'Description is too long.' });
     }
 
-    const manage = await userCanManageClass(req.user, classId);
-    if (!manage.ok && req.user.role !== 'admin') {
-      return res.status(403).json({ error: 'You can only post to classes you teach.' });
+    let manage = { ok: false, cls: null };
+    let schoolName = null;
+    if (schoolWide) {
+      // School-wide moment — only the head teacher / admin can speak for the whole school
+      if (!['head_teacher', 'admin'].includes(req.user.role)) {
+        return res.status(403).json({ error: 'Only the head teacher can post to the whole school.' });
+      }
+      const sid = await resolveSchoolIdForUser(req.user);
+      if (!sid) return res.status(400).json({ error: 'Link a school first to post school-wide moments.' });
+      req.user.school_id = sid;
+      const sn = await pool.query('SELECT name FROM schools WHERE id = $1', [sid]);
+      schoolName = sn.rows[0]?.name || 'the school';
+    } else {
+      manage = await userCanManageClass(req.user, classId);
+      if (!manage.ok && req.user.role !== 'admin') {
+        return res.status(403).json({ error: 'You can only post to classes you teach.' });
+      }
     }
 
     const ins = await pool.query(
-      `INSERT INTO class_moments (class_id, teacher_id, description)
-       VALUES ($1,$2,$3) RETURNING *`,
-      [classId, req.user.id, description]
+      `INSERT INTO class_moments (class_id, teacher_id, description, school_id, school_wide)
+       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [schoolWide ? null : classId, req.user.id, description, schoolWide ? req.user.school_id : null, schoolWide]
     );
     const moment = ins.rows[0];
     const files = req.files || [];
@@ -331,8 +358,9 @@ router.post('/', authenticateToken, momentPhotosMiddleware(), async (req, res) =
     const published = {
       ...moment,
       teacher_name: teacherMeta.name || 'Teacher',
-      class_name: manage.cls?.name || '',
+      class_name: schoolWide ? null : (manage.cls?.name || ''),
       teacher_avatar_path: teacherMeta.avatar_path || null,
+      comment_count: 0,
       images: imageRows,
     };
 
@@ -344,14 +372,24 @@ router.post('/', authenticateToken, momentPhotosMiddleware(), async (req, res) =
 
     const teacherId = req.user.id;
     const className = manage.cls?.name;
+    const schoolId = req.user.school_id;
     setImmediate(async () => {
       try {
-        await notifyClassMomentPublished({
-          momentId: moment.id,
-          classId,
-          teacherId,
-          className,
-        });
+        if (schoolWide) {
+          await notifySchoolMomentPublished({
+            momentId: moment.id,
+            schoolId,
+            teacherId,
+            schoolName,
+          });
+        } else {
+          await notifyClassMomentPublished({
+            momentId: moment.id,
+            classId,
+            teacherId,
+            className,
+          });
+        }
       } catch (notifyErr) {
         console.error('[class_moments/notify]', notifyErr);
       }
@@ -369,14 +407,118 @@ router.delete('/:id', authenticateToken, async (req, res) => {
     const row = await pool.query('SELECT * FROM class_moments WHERE id = $1', [momentId]);
     if (!row.rows.length) return res.status(404).json({ error: 'Not found.' });
     const moment = row.rows[0];
-    const manage = await userCanManageClass(req.user, moment.class_id);
-    if (!manage.ok && req.user.role !== 'admin') {
+    let canDelete = moment.teacher_id === req.user.id || req.user.role === 'admin';
+    if (!canDelete && moment.school_wide) {
+      const sid = await resolveSchoolIdForUser(req.user);
+      canDelete = req.user.role === 'head_teacher' && !!sid && sid === moment.school_id;
+    }
+    if (!canDelete && !moment.school_wide) {
+      const manage = await userCanManageClass(req.user, moment.class_id);
+      canDelete = manage.ok;
+    }
+    if (!canDelete) {
       return res.status(403).json({ error: 'Forbidden.' });
     }
     await pool.query('DELETE FROM class_moments WHERE id = $1', [momentId]);
     res.json({ ok: true });
   } catch (err) {
     console.error('[class_moments/delete]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+/** GET comments on a moment (anyone who can see the moment) */
+router.get('/:id/comments', authenticateToken, async (req, res) => {
+  const momentId = momentIdNum(req.params.id);
+  if (!momentId) return res.status(400).json({ error: 'Invalid moment.' });
+  try {
+    const mrow = await pool.query('SELECT id, class_id, school_wide, school_id FROM class_moments WHERE id = $1', [momentId]);
+    if (!mrow.rows.length) return res.status(404).json({ error: 'Not found.' });
+    const access = await userCanSeeMoment(req.user, mrow.rows[0]);
+    if (!access.ok && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden.' });
+    }
+    const rows = await pool.query(
+      `SELECT cc.id, cc.body, cc.created_at, cc.user_id,
+              u.name AS user_name, u.role AS user_role, p.avatar_path AS user_avatar_path
+       FROM class_moment_comments cc
+       JOIN users u ON u.id = cc.user_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+       WHERE cc.moment_id = $1
+       ORDER BY cc.created_at ASC
+       LIMIT 200`,
+      [momentId]
+    );
+    res.json(rows.rows);
+  } catch (err) {
+    console.error('[class_moments/comments]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+/** POST a comment (parents, students and staff who can see the moment) */
+router.post('/:id/comments', authenticateToken, async (req, res) => {
+  const momentId = momentIdNum(req.params.id);
+  if (!momentId) return res.status(400).json({ error: 'Invalid moment.' });
+  if (!REACT_ROLES.has(req.user.role)) {
+    return res.status(403).json({ error: 'Comments are not available for your account.' });
+  }
+  const body = String(req.body?.body || '').trim();
+  if (body.length < 1) return res.status(400).json({ error: 'Write a comment first.' });
+  if (body.length > 1000) return res.status(400).json({ error: 'Comment is too long (max 1000 characters).' });
+  try {
+    const mrow = await pool.query('SELECT id, class_id, school_wide, school_id, teacher_id FROM class_moments WHERE id = $1', [momentId]);
+    if (!mrow.rows.length) return res.status(404).json({ error: 'Not found.' });
+    const moment = mrow.rows[0];
+    const access = await userCanSeeMoment(req.user, moment);
+    if (!access.ok && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden.' });
+    }
+    const ins = await pool.query(
+      `INSERT INTO class_moment_comments (moment_id, user_id, body) VALUES ($1,$2,$3) RETURNING *`,
+      [momentId, req.user.id, body]
+    );
+    const c = ins.rows[0];
+    const meta = await pool.query(
+      `SELECT u.name AS user_name, u.role AS user_role, p.avatar_path AS user_avatar_path
+       FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id WHERE u.id = $1`,
+      [req.user.id]
+    );
+    res.status(201).json({ ...c, ...(meta.rows[0] || {}) });
+  } catch (err) {
+    console.error('[class_moments/comment]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+/** DELETE a comment — its author, staff who manage the class/school, or admin */
+router.delete('/comments/:commentId', authenticateToken, async (req, res) => {
+  const commentId = parseInt(req.params.commentId, 10);
+  if (!commentId) return res.status(400).json({ error: 'Invalid comment.' });
+  try {
+    const row = await pool.query(
+      `SELECT cc.id, cc.user_id, m.class_id, m.school_wide, m.school_id, m.teacher_id AS moment_owner
+       FROM class_moment_comments cc
+       JOIN class_moments m ON m.id = cc.moment_id
+       WHERE cc.id = $1`,
+      [commentId]
+    );
+    if (!row.rows.length) return res.status(404).json({ error: 'Not found.' });
+    const c = row.rows[0];
+    let ok = c.user_id === req.user.id || req.user.role === 'admin' || c.moment_owner === req.user.id;
+    if (!ok && c.school_wide) {
+      const sid = await resolveSchoolIdForUser(req.user);
+      ok = req.user.role === 'head_teacher' && !!sid && sid === c.school_id;
+    }
+    if (!ok && !c.school_wide) {
+      const manage = await userCanManageClass(req.user, c.class_id);
+      ok = manage.ok;
+    }
+    if (!ok) return res.status(403).json({ error: 'Forbidden.' });
+    await pool.query('DELETE FROM class_moment_comments WHERE id = $1', [commentId]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[class_moments/comment delete]', err);
     res.status(500).json({ error: 'Internal server error.' });
   }
 });
