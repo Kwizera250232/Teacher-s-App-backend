@@ -894,8 +894,6 @@ ${quizRows}
 // ═══════════════════════════════════════════════════════════════════════════
 // MID-TERM REPORT CARD (.doc) — uses ONLY teacher-recorded cat_marks
 // ═══════════════════════════════════════════════════════════════════════════
-const { sendMail } = require('../lib/optionalMailer');
-
 pool.query(`
   CREATE TABLE IF NOT EXISTS midterm_report_settings (
     class_id INTEGER PRIMARY KEY REFERENCES classes(id) ON DELETE CASCADE,
@@ -1372,8 +1370,24 @@ async function collectReportFiles(classId, body, user) {
   return { files, roster, p, teacherName, picked };
 }
 
-// POST /:classId/midterm-report/folder — build the reports folder and return its link (no email)
+// POST /:classId/midterm-report/folder — build the reports folder for the teacher (download only)
 router.post('/:classId/midterm-report/folder', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
+  const classId = req.params.classId;
+  try {
+    const out = await collectReportFiles(classId, req.body, req.user);
+    if (out.error) return res.status(out.status || 500).json({ error: out.error });
+    await saveSettings(classId, out.p);
+    if (await assertNotLocked(classId, 'mid_term', out.p.term, res)) return;
+    const folderToken = saveReportFolder(out.files, { className: out.p.className, term: out.p.term, schoolName: out.p.schoolName });
+    res.json({ ok: true, count: out.files.length, students: out.roster.length, folder_url: `${publicApiBase(req)}/api/catmarks/report-folder/${folderToken}` });
+  } catch (err) {
+    console.error('[midterm folder]', err.message);
+    res.status(500).json({ error: 'Could not build the reports folder right now.' });
+  }
+});
+
+// POST /:classId/midterm-report/submit — build the folder AND file it in the HT's Reports inbox
+router.post('/:classId/midterm-report/submit', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   const classId = req.params.classId;
   try {
     const out = await collectReportFiles(classId, req.body, req.user);
@@ -1385,72 +1399,10 @@ router.post('/:classId/midterm-report/folder', authenticateToken, requireRole('t
       classId, teacherId: req.user.id, teacherName: out.teacherName, reportType: 'mid_term',
       term: out.p.term, folderToken, fileCount: out.files.length, studentCount: out.roster.length, className: out.p.className,
     });
-    res.json({ ok: true, count: out.files.length, students: out.roster.length, folder_url: `${publicApiBase(req)}/api/catmarks/report-folder/${folderToken}` });
+    res.json({ ok: true, submitted: true, count: out.files.length, students: out.roster.length, folder_url: `${publicApiBase(req)}/api/catmarks/report-folder/${folderToken}` });
   } catch (err) {
-    console.error('[midterm folder]', err.message);
-    res.status(500).json({ error: 'Could not build the reports folder right now.' });
-  }
-});
-
-// POST /:classId/midterm-report/send-all — emails every student's report to the school authority
-router.post('/:classId/midterm-report/send-all', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
-  const classId = req.params.classId;
-  try {
-    // Multiple recipients: authority_emails[] and/or comma/semicolon list in authority_email
-    const emailRx = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const recipients = [...new Set(
-      (Array.isArray(req.body.authority_emails) ? req.body.authority_emails : [])
-        .concat(String(req.body.authority_email || '').split(/[,;\s]+/))
-        .map((e) => String(e).trim().toLowerCase())
-        .filter((e) => emailRx.test(e))
-    )];
-    if (!recipients.length) {
-      return res.status(400).json({ error: 'Add at least one valid email address.' });
-    }
-
-    const out = await collectReportFiles(classId, req.body, req.user);
-    if (out.error) return res.status(out.status || 500).json({ error: out.error });
-    const { files, roster, p, teacherName } = out;
-    if (await assertNotLocked(classId, 'mid_term', p.term, res)) return;
-    p.authorityEmail = recipients.join(', '); // persisted so the list is remembered next time
-    await saveSettings(classId, p);
-
-    // ONE folder holding every Word report — the email carries a single folder link.
-    // Recipient presses it → a folder page opens (like a folder on a PC) → each
-    // file downloads straight to their device and opens in Word. No ZIP at all.
-    const folderToken = saveReportFolder(files, { className: p.className, term: p.term, schoolName: p.schoolName });
-    const folderUrl = `${publicApiBase(req)}/api/catmarks/report-folder/${folderToken}`;
-    await recordSubmission({
-      classId, teacherId: req.user.id, teacherName, reportType: 'mid_term',
-      term: p.term, folderToken, fileCount: files.length, studentCount: roster.length, className: p.className,
-    });
-
-    const subject = `Mid-Term ${p.term} Reports — ${p.className} (${roster.length} students)`;
-    const html = `<div style="font-family:Arial,sans-serif;max-width:560px;">
-      <h2 style="color:#075e54;margin-bottom:6px;">Mid-Term ${escHtml(p.term)} Report Cards</h2>
-      <p style="color:#334155;">
-        <strong>${escHtml(p.schoolName || 'School')}</strong>${p.district ? ` · ${escHtml(p.district)} District` : ''}<br/>
-        Class: <strong>${escHtml(p.className)}</strong> · Academic Year: <strong>${escHtml(p.year)}</strong>
-      </p>
-      <p style="color:#334155;"><strong>${escHtml(teacherName)}</strong> prepared <strong>${files.length} Word documents</strong>: the <strong>class proclamation</strong> (ranked marks list), a class marks summary, and <strong>${roster.length}</strong> mid-term report cards — all inside <strong>one folder</strong>.</p>
-      <p style="text-align:center;margin:26px 0;">
-        <a href="${folderUrl}" style="background:#075e54;color:#ffffff;padding:14px 26px;border-radius:8px;text-decoration:none;font-weight:bold;font-size:16px;display:inline-block;">📁 Open the reports folder</a>
-      </p>
-      <p style="color:#334155;font-size:14px;">Press the button — the folder opens like a folder on a computer. Inside, press any report to download it to your phone or PC, then open and print it in Word. <strong>No ZIP file</strong> — nothing to extract.</p>
-      <p style="color:#64748b;font-size:12.5px;word-break:break-all;">Folder link: <a href="${folderUrl}" style="color:#0b5cad;">${folderUrl}</a><br/>The folder stays available for 45 days.</p>
-      <p style="color:#64748b;font-size:13px;margin-top:22px;">Sent from UClass — this is an automated delivery, please do not reply.</p>
-    </div>`;
-    const text = `Mid-Term ${p.term} reports for ${p.className} — open the folder (${files.length} Word documents inside, no ZIP): ${folderUrl}`;
-    let sentTo = 0; let lastReason = '';
-    for (const to of recipients) {
-      const r = await sendMail({ to, subject, html, text });
-      if (r?.sent) sentTo += 1; else lastReason = r?.reason || '';
-    }
-    if (!sentTo) return res.status(502).json({ error: lastReason || 'Email could not be sent. Check the school email settings.' });
-    res.json({ ok: true, sent: roster.length, to: recipients.join(', '), delivered: sentTo, total_recipients: recipients.length, folder_url: folderUrl });
-  } catch (err) {
-    console.error('[midterm send-all]', err.message);
-    res.status(500).json({ error: 'Could not email the reports right now.' });
+    console.error('[midterm submit]', err.message);
+    res.status(500).json({ error: 'Could not submit the reports right now.' });
   }
 });
 
@@ -2276,6 +2228,64 @@ router.post('/:classId/endterm-report/submit', authenticateToken, requireRole('t
 });
 
 // ─────────────────────────────── HT REPORTS INBOX ───────────────────────────
+
+// GET /reports-progress — live marks-entry progress per class: how far each teacher
+// is with CAT marks and EXAM marks for every term (drives the HT dashboard %).
+router.get('/reports-progress', authenticateToken, requireRole('head_teacher'), async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    if (!schoolId) return res.json({ classes: [] });
+    const classes = (await pool.query(
+      `SELECT c.id, c.name AS class_name, t.name AS teacher_name
+       FROM classes c JOIN users t ON t.id = c.teacher_id
+       WHERE t.school_id = $1 ORDER BY c.name`, [schoolId]
+    )).rows;
+    if (!classes.length) return res.json({ classes: [] });
+    const ids = classes.map((c) => c.id);
+    const rosters = {};
+    for (const r of (await pool.query(
+      `SELECT class_id, COUNT(*)::int AS n FROM class_members WHERE class_id = ANY($1::int[]) GROUP BY class_id`, [ids]
+    )).rows) rosters[r.class_id] = r.n;
+    const sheets = {};
+    for (const r of (await pool.query(
+      `SELECT id, class_id, name, active FROM cat_term_sheets WHERE class_id = ANY($1::int[]) ORDER BY id`, [ids]
+    )).rows) (sheets[r.class_id] ||= []).push(r);
+    const cells = async (table) => {
+      const out = {};
+      for (const r of (await pool.query(
+        `SELECT class_id, sheet_id, COUNT(*)::int AS cells, COUNT(DISTINCT subject)::int AS subs
+         FROM ${table} WHERE class_id = ANY($1::int[]) GROUP BY class_id, sheet_id`, [ids]
+      )).rows) out[`${r.class_id}:${r.sheet_id}`] = r;
+      return out;
+    };
+    const cat = await cells('cat_marks');
+    const exam = await cells('exam_marks');
+    const roman = ['I', 'II', 'III'];
+    res.json({
+      classes: classes.map((c) => {
+        const n = rosters[c.id] || 0;
+        const terms = numberedSheets(sheets[c.id] || []).map((sh) => {
+          const ck = `${c.id}:${sh.id}`;
+          const subs = Math.max(cat[ck]?.subs || 0, exam[ck]?.subs || 0, 1);
+          const expected = n * subs || 0;
+          const catPct = expected ? Math.min(100, Math.round(((cat[ck]?.cells || 0) / expected) * 100)) : 0;
+          const examPct = expected ? Math.min(100, Math.round(((exam[ck]?.cells || 0) / expected) * 100)) : 0;
+          return {
+            term: roman[sh.term - 1] || String(sh.term), sheet_name: sh.name, subjects: subs,
+            students: n, cat_cells: cat[ck]?.cells || 0, exam_cells: exam[ck]?.cells || 0,
+            cat_pct: catPct, exam_pct: examPct,
+            mid_pct: catPct, end_pct: Math.round((catPct + examPct) / 2),
+          };
+        });
+        const flat = terms.length ? Math.round(terms.reduce((a, t) => a + t.end_pct, 0) / terms.length) : 0;
+        return { class_id: c.id, class_name: c.class_name, teacher_name: c.teacher_name, students: n, terms, yearly_pct: flat };
+      }),
+    });
+  } catch (err) {
+    console.error('[reports progress]', err.message);
+    res.status(500).json({ error: 'Could not load marks progress.' });
+  }
+});
 
 // GET /reports-inbox — every reports folder teachers of the school submitted, newest first
 router.get('/reports-inbox', authenticateToken, requireRole('head_teacher'), async (req, res) => {
