@@ -2580,7 +2580,11 @@ router.get('/school-standings', authenticateToken, requireRole('head_teacher'), 
                  / GREATEST(COALESCE(NULLIF(m.total_marks,0),100),1), 1.0)) * 100 AS pct,
               SUM(m.marks_obtained)::float AS marks,
               SUM(COALESCE(NULLIF(m.total_marks,0),100))::float AS total
-       FROM cat_marks m
+       FROM (
+         SELECT class_id, student_id, marks_obtained, total_marks FROM cat_marks
+         UNION ALL
+         SELECT class_id, student_id, marks_obtained, total_marks FROM exam_marks
+       ) m
        JOIN classes c ON c.id = m.class_id
        JOIN users t ON t.id = c.teacher_id
        JOIN users u ON u.id = m.student_id
