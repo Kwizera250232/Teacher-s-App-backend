@@ -475,4 +475,39 @@ ok('bottom rows: percentage, rank out of class size, and remarks are completed',
   assert.strictEqual(T[6][4], 'Work harder', 'remarks land in this term\u2019s slot');
 });
 
+ok('band-pack card: only the class band page is filled and kept', () => {
+  const pageBreak = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+  const bandPage = (band, clsRange, max) =>
+    p(`PRIMARY LEARNER PROGRESS REPORT (${band})`) +
+    p(`CLASS: ${clsRange}`) +
+    `<w:tbl><w:tblPr/><w:tr>${cell('SUBJECT')}${span('MAXIMUM', 3)}${span('TERM 1', 5)}</w:tr>` +
+    row('', 'EU', 'ET', 'TOT', 'EU', 'ET', 'TOT', '%', 'GR') +
+    row('English', String(max / 2), String(max / 2), String(max), '', '', '', '', '') +
+    row('TOTAL', String(max / 2), String(max / 2), String(max), '', '', '', '', '') + '</w:tbl>';
+  const bandCard = makeDocx(
+    bandPage('LOWER PRIMARY: P1 – P3', 'P1 / P2 / P3', 100) + pageBreak +
+    bandPage('UPPER PRIMARY: P4 – P6', 'P4 / P5 / P6', 200) +
+    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>');
+  const a = analyzeDocx(bandCard, 'b.docx');
+  assert(a.card_pages && a.card_pages.length === 2, 'two band pages detected');
+  assert.strictEqual(a.card_pages[0].band, 'lower-primary');
+  assert.strictEqual(a.card_pages[1].band, 'upper-primary');
+  const det = { cat: 30, cat_out: 40, exam: 50, exam_out: 60, total: 80, max: 100, pct: 80, grade: 'A' };
+  const data = (pnum) => ({
+    current_term: 1, term_name: 'Term I', _band: { levelKey: 'primary', pnum },
+    subjects: [{ subject_name: 'English', out_of: 100, term1: det, period: det }],
+  });
+  const cfg = G.mergeConfig(null);
+  const out6 = docText(generateReportDocx(bandCard, [], a, data(6), cfg).buffer);
+  assert(out6.includes('UPPER PRIMARY') && !out6.includes('LOWER PRIMARY'), 'P6 keeps only the upper-primary page');
+  const T6 = tableToMatrix(tableRanges(out6)[0].xml);
+  assert.strictEqual(T6[2][4], '75', 'P6 marks scaled into the upper page’s own MAX (100 cat, not 50)');
+  const out2 = docText(generateReportDocx(bandCard, [], a, data(2), cfg).buffer);
+  assert(out2.includes('LOWER PRIMARY') && !out2.includes('UPPER PRIMARY'), 'P2 keeps only the lower-primary page');
+  const T2 = tableToMatrix(tableRanges(out2)[0].xml);
+  assert.strictEqual(T2[2][4], '37.5', 'P2 marks scaled into the lower page’s MAX (50 cat)');
+  const out0 = docText(generateReportDocx(bandCard, [], a, data(null), cfg).buffer);
+  assert(out0.includes('LOWER PRIMARY') && out0.includes('UPPER PRIMARY'), 'no band match keeps the whole document');
+});
+
 console.log(`\n${pass} checks passed${process.exitCode ? ' — FAILURES above' : ''}`);
