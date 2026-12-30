@@ -107,7 +107,31 @@ router.post('/request-school', authenticateToken, requireRole('teacher'), async 
   }
 });
 
-router.get('/my-school-request', authenticateToken, requireRole('teacher'), async (req, res) => {
+// Head teachers link themselves directly — there is no in-school approver above them.
+router.post('/link-school', authenticateToken, requireRole('head_teacher'), async (req, res) => {
+  const { school_id } = req.body;
+  if (!school_id) return res.status(400).json({ error: 'School is required.' });
+  try {
+    const school = await pool.query('SELECT id, name FROM schools WHERE id = $1', [school_id]);
+    if (school.rows.length === 0) return res.status(404).json({ error: 'School not found.' });
+    if (Number(school_id) !== Number(req.user.school_id)) {
+      const taken = await pool.query(
+        "SELECT id FROM users WHERE school_id = $1 AND role = 'head_teacher' AND is_approved = TRUE AND id <> $2 LIMIT 1",
+        [school_id, req.user.id]
+      );
+      if (taken.rows.length > 0) {
+        return res.status(409).json({ error: 'That school already has a head teacher. Ask the UClass admin to move your account.' });
+      }
+    }
+    await pool.query('UPDATE users SET school_id = $1 WHERE id = $2', [school_id, req.user.id]);
+    res.json({ school_id: Number(school_id), school_name: school.rows[0].name, message: `Account linked to ${school.rows[0].name}.` });
+  } catch (err) {
+    console.error('[link-school]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+router.get('/my-school-request', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT sjr.*, s.name AS school_name FROM school_join_requests sjr
