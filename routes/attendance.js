@@ -545,7 +545,7 @@ router.get('/leave/analytics', authenticateToken, requireActiveSubscription, asy
        GROUP BY staff_id`,
       [req.user.school_id, span]
     )).rows;
-    const attMap = Object.fromEntries(att.rows.map((a) => [a.staff_id, Number(a.total) ? Math.round((Number(a.good) / Number(a.total)) * 100) : null]));
+    const attMap = Object.fromEntries(att.map((a) => [a.staff_id, Number(a.total) ? Math.round((Number(a.good) / Number(a.total)) * 100) : null]));
 
     const todayStr = today();
     const per = teachers.map((t) => {
