@@ -59,6 +59,10 @@ pool.query(`
   );
   ALTER TABLE cat_marks ADD COLUMN IF NOT EXISTS sheet_id INTEGER;
   CREATE INDEX IF NOT EXISTS idx_cat_marks_sheet ON cat_marks(sheet_id);
+
+  -- School-wide current term: the HT sets it once; classes still on an older
+  -- active marks sheet are flagged so nobody reports into the wrong term.
+  ALTER TABLE schools ADD COLUMN IF NOT EXISTS current_term INTEGER NOT NULL DEFAULT 1;
 `).catch(e => console.error('[cat_marks] migration error:', e.message));
 
 // Sheets constraint + backfill: marks now unique per (class, student, cat#, subject, sheet)
@@ -334,7 +338,11 @@ router.get('/:classId/sheets', authenticateToken, requireRole('teacher', 'head_t
        FROM cat_term_sheets s WHERE s.class_id = $1 ORDER BY s.id`,
       [classId]
     )).rows;
-    res.json({ sheets, active_id: active.id });
+    const schoolId = access.cls?.teacher_school_id || null;
+    const schoolTerm = schoolId
+      ? Number((await pool.query('SELECT current_term FROM schools WHERE id = $1', [schoolId])).rows[0]?.current_term || 1)
+      : 1;
+    res.json({ sheets, active_id: active.id, school_term: schoolTerm });
   } catch (err) {
     console.error('[cat_marks sheets] list error:', err.message);
     res.status(500).json({ error: 'Internal server error.' });
@@ -361,6 +369,22 @@ router.post('/:classId/sheets', authenticateToken, requireRole('teacher', 'head_
     res.json({ sheet });
   } catch (err) {
     console.error('[cat_marks sheets] create error:', err.message);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// PUT /school-term — the HT declares the school's current term once (1-6)
+router.put('/school-term', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+  try {
+    const term = Number(req.body?.term);
+    if (!Number.isInteger(term) || term < 1 || term > 6) {
+      return res.status(400).json({ error: 'term must be a whole number 1–6.' });
+    }
+    if (!req.user.school_id) return res.status(400).json({ error: 'No school linked to your account.' });
+    await pool.query('UPDATE schools SET current_term = $1 WHERE id = $2', [term, req.user.school_id]);
+    res.json({ ok: true, current_term: term });
+  } catch (err) {
+    console.error('[cat_marks school-term]', err.message);
     res.status(500).json({ error: 'Internal server error.' });
   }
 });
@@ -2262,7 +2286,10 @@ router.get('/reports-progress', authenticateToken, requireRole('head_teacher'), 
     const cat = await cells('cat_marks');
     const exam = await cells('exam_marks');
     const roman = ['I', 'II', 'III'];
+    const schoolTerm = Number((await pool.query('SELECT current_term FROM schools WHERE id = $1', [schoolId])).rows[0]?.current_term || 1);
     res.json({
+      school_term: roman[schoolTerm - 1] || String(schoolTerm),
+      school_term_num: schoolTerm,
       classes: classes.map((c) => {
         const n = rosters[c.id] || 0;
         const terms = numberedSheets(sheets[c.id] || []).map((sh) => {
@@ -2279,7 +2306,9 @@ router.get('/reports-progress', authenticateToken, requireRole('head_teacher'), 
           };
         });
         const flat = terms.length ? Math.round(terms.reduce((a, t) => a + t.end_pct, 0) / terms.length) : 0;
-        return { class_id: c.id, class_name: c.class_name, teacher_name: c.teacher_name, students: n, terms, yearly_pct: flat };
+        const activeSheet = (sheets[c.id] || []).find((s) => s.active);
+        const activeTerm = activeSheet ? numberedSheets(sheets[c.id] || []).find((s) => s.id === activeSheet.id)?.term : null;
+        return { class_id: c.id, class_name: c.class_name, teacher_name: c.teacher_name, students: n, terms, yearly_pct: flat, active_term: activeTerm || null };
       }),
     });
   } catch (err) {
