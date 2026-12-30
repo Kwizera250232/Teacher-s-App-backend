@@ -373,6 +373,20 @@ router.post('/:classId/sheets', authenticateToken, requireRole('teacher', 'head_
   }
 });
 
+// GET /school-term — read the school's declared current term (defaults to 1)
+router.get('/school-term', authenticateToken, requireRole('teacher', 'head_teacher', 'admin'), async (req, res) => {
+  try {
+    if (!req.user.school_id) return res.status(400).json({ error: 'No school linked to your account.' });
+    const r = await pool.query('SELECT current_term FROM schools WHERE id = $1', [req.user.school_id]);
+    const term = Number(r.rows[0]?.current_term) || 1;
+    const roman = ['I', 'II', 'III', 'IV', 'V', 'VI'];
+    res.json({ current_term: term, term_label: roman[term - 1] || String(term) });
+  } catch (err) {
+    console.error('[cat_marks school-term get]', err.message);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 // PUT /school-term — the HT declares the school's current term once (1-6)
 router.put('/school-term', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
   try {
