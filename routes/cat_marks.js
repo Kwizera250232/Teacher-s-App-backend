@@ -2531,7 +2531,7 @@ router.get('/school-standings', authenticateToken, requireRole('head_teacher'), 
     const rows = (await pool.query(
       `SELECT m.class_id, c.name AS class_name, c.subject, c.grade, t.name AS teacher_name,
               m.student_id, u.name AS student_name,
-              SUM(m.marks_obtained)::float AS marks, SUM(COALESGE(NULLIF(m.total_marks,0),100))::float AS total
+              SUM(m.marks_obtained)::float AS marks, SUM(COALESCE(NULLIF(m.total_marks,0),100))::float AS total
        FROM cat_marks m
        JOIN classes c ON c.id = m.class_id
        JOIN users t ON t.id = c.teacher_id
