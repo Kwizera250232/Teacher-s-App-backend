@@ -32,8 +32,11 @@ function momentSelectSql(extraWhere = '', extraParams = []) {
       SELECT m.*,
              u.name AS teacher_name,
              u.email AS teacher_email,
+             u.role AS teacher_role,
              COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS teacher_avatar_path,
              c.name AS class_name,
+             (SELECT COUNT(*)::int FROM class_moment_reads r
+              WHERE r.moment_id = m.id) AS seen_count,
              COALESCE(
                (SELECT json_agg(json_build_object(
                  'id', i.id,
