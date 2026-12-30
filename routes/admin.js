@@ -1332,6 +1332,24 @@ router.get('/subscription/pay-status/:referenceId', authenticateToken, requireRo
   }
 });
 
+// GET /subscription/history — the school's own payment history (receipts)
+router.get('/subscription/history', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+  try {
+    await ensureSubscriptionSchema();
+    const schoolId = subSchoolId(req);
+    if (!schoolId) return res.status(400).json({ error: 'Link a school first.' });
+    const rows = (await pool.query(
+      `SELECT reference_id, amount_rwf, status, mode, phone, paid_at, period_end, created_at
+       FROM school_subscription_payments WHERE school_id = $1 ORDER BY created_at DESC LIMIT 25`,
+      [schoolId]
+    )).rows;
+    res.json({ payments: rows });
+  } catch (err) {
+    console.error('[subscription history]', err.message);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 // PUT /schools/:id/subscription — admin activates/extends a school after bank transfer or pilot
 router.put('/schools/:id/subscription', ...adminOnly, async (req, res) => {
   try {
