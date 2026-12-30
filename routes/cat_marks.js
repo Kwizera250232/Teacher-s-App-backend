@@ -2576,32 +2576,40 @@ router.get('/school-standings', authenticateToken, requireRole('head_teacher'), 
     const rows = (await pool.query(
       `SELECT m.class_id, c.name AS class_name, c.subject, c.grade, t.name AS teacher_name,
               m.student_id, u.name AS student_name,
-              SUM(m.marks_obtained)::float AS marks, SUM(COALESCE(NULLIF(m.total_marks,0),100))::float AS total
+              AVG(LEAST(COALESCE(m.marks_obtained,0)::float
+                 / GREATEST(COALESCE(NULLIF(m.total_marks,0),100),1), 1.0)) * 100 AS pct,
+              SUM(m.marks_obtained)::float AS marks,
+              SUM(COALESCE(NULLIF(m.total_marks,0),100))::float AS total
        FROM cat_marks m
        JOIN classes c ON c.id = m.class_id
        JOIN users t ON t.id = c.teacher_id
        JOIN users u ON u.id = m.student_id
        WHERE t.school_id = $1
-         AND m.student_id NOT IN (
-           SELECT student_id FROM class_members WHERE class_id = m.class_id AND departed_at IS NOT NULL)
+         AND EXISTS (
+           SELECT 1 FROM class_members cm
+           WHERE cm.class_id = m.class_id AND cm.student_id = m.student_id
+             AND cm.departed_at IS NULL)
        GROUP BY m.class_id, c.name, c.subject, c.grade, t.name, m.student_id, u.name`, [schoolId]
     )).rows;
 
     // Group per class
     const byClass = {};
     for (const r of rows) {
-      const pct = r.total > 0 ? Math.round((r.marks / r.total) * 1000) / 10 : 0;
+      const pct = Math.round(r.pct * 10) / 10;
       (byClass[r.class_id] ||= {
         id: r.class_id, name: r.class_name, subject: r.subject, grade: r.grade,
-        teacher_name: r.teacher_name, marks_sum: 0, total_sum: 0, students: [],
+        teacher_name: r.teacher_name, students: [],
       });
-      const cls = byClass[r.class_id];
-      cls.marks_sum += r.marks; cls.total_sum += r.total;
-      cls.students.push({ id: r.student_id, name: r.student_name, pct, marks: Math.round(r.marks * 10) / 10, total: Math.round(r.total * 10) / 10 });
+      byClass[r.class_id].students.push({
+        id: r.student_id, name: r.student_name, pct,
+        marks: Math.round(r.marks * 10) / 10, total: Math.round(r.total * 10) / 10,
+      });
     }
 
     const classes = Object.values(byClass).map((c) => {
-      const avg = c.total_sum > 0 ? Math.round((c.marks_sum / c.total_sum) * 1000) / 10 : 0;
+      const avg = c.students.length
+        ? Math.round((c.students.reduce((n, s) => n + s.pct, 0) / c.students.length) * 10) / 10
+        : 0;
       const top = [...c.students].sort((a, b) => b.pct - a.pct).slice(0, 3);
       return {
         id: c.id, name: c.name, subject: c.subject, grade: c.grade, teacher_name: c.teacher_name,
@@ -2612,9 +2620,8 @@ router.get('/school-standings', authenticateToken, requireRole('head_teacher'), 
     // School-wide top students: average their pct across all classes they're in
     const stuMap = {};
     for (const r of rows) {
-      const pct = r.total > 0 ? (r.marks / r.total) * 100 : 0;
       (stuMap[r.student_id] ||= { id: r.student_id, name: r.student_name, sum: 0, n: 0, classes: new Set() });
-      stuMap[r.student_id].sum += pct; stuMap[r.student_id].n += 1;
+      stuMap[r.student_id].sum += r.pct; stuMap[r.student_id].n += 1;
       stuMap[r.student_id].classes.add(r.class_name);
     }
     const top_students = Object.values(stuMap)
