@@ -85,7 +85,7 @@ async function manageableClasses(user) {
   if ((user.role === 'head_teacher' || user.role === 'admin') && user.school_id) {
     return (await pool.query(
       `SELECT c.id, c.name, c.subject, c.class_code, t.name AS teacher_name,
-              (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id) AS student_count
+              (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id AND cm.departed_at IS NULL) AS student_count
        FROM classes c JOIN users t ON t.id = c.teacher_id
        WHERE t.school_id = $1 OR c.teacher_id = $2
        ORDER BY c.name`, [user.school_id, user.id]
@@ -93,7 +93,7 @@ async function manageableClasses(user) {
   }
   return (await pool.query(
     `SELECT c.id, c.name, c.subject, c.class_code, t.name AS teacher_name,
-            (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id) AS student_count
+            (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id AND cm.departed_at IS NULL) AS student_count
      FROM classes c JOIN users t ON t.id = c.teacher_id
      WHERE c.teacher_id = $1 OR EXISTS (SELECT 1 FROM class_co_teachers ct WHERE ct.class_id = c.id AND ct.teacher_id = $1)
      ORDER BY c.name`, [user.id]
@@ -618,7 +618,7 @@ router.get('/classes/:classId/roster', authenticateToken, requireRole(...STAFF),
     const manage = await userCanManageClass(req.user, req.params.classId);
     if (!manage.ok) return res.status(403).json({ error: 'Not your class.' });
     const rows = (await pool.query(
-      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`,
+      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`,
       [req.params.classId]
     )).rows;
     res.json({ students: rows });
@@ -637,7 +637,7 @@ router.get('/completion', authenticateToken, requireRole(...STAFF), async (req, 
     const ids = classes.map((c) => c.id);
     const rows = (await pool.query(
       `SELECT c.id AS class_id, c.name AS class_name, t.name AS teacher_name,
-        (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id) AS students_total,
+        (SELECT COUNT(*)::int FROM class_members cm WHERE cm.class_id = c.id AND cm.departed_at IS NULL) AS students_total,
         (SELECT COUNT(*)::int FROM generated_report_cards g WHERE g.class_id = c.id AND g.period_id = $2) AS generated,
         (SELECT COUNT(*)::int FROM generated_report_cards g WHERE g.class_id = c.id AND g.period_id = $2 AND g.status = 'published') AS published
        FROM classes c LEFT JOIN users t ON t.id = c.teacher_id
@@ -694,7 +694,7 @@ router.get('/comments', authenticateToken, requireRole(...STAFF), async (req, re
     const manage = await userCanManageClass(req.user, classId);
     if (!manage.ok) return res.status(403).json({ error: 'Not your class.' });
     const roster = (await pool.query(
-      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`,
+      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`,
       [classId]
     )).rows;
     const comments = (await pool.query(
@@ -818,7 +818,7 @@ async function runJob(jobId) {
         ? await rd.classPositions({ classId, period, gradingConfig: cfg, subjects })
         : { pos: {}, size: 0 };
       const roster = (await pool.query(
-        `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1
+        `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL
            AND ($2::int[] IS NULL OR u.id = ANY($2::int[])) ORDER BY u.name`,
         [classId, job.options?.student_ids?.length ? job.options.student_ids : null]
       )).rows;
@@ -1017,7 +1017,7 @@ router.post('/generate', authenticateToken, requireRole(...STAFF), async (req, r
 
     const total = (await pool.query(
       `SELECT COUNT(DISTINCT cm.student_id)::int AS n FROM class_members cm
-       WHERE cm.class_id = ANY($1::int[]) AND ($2::int[] IS NULL OR cm.student_id = ANY($2::int[]))`,
+       WHERE cm.class_id = ANY($1::int[]) AND cm.departed_at IS NULL AND ($2::int[] IS NULL OR cm.student_id = ANY($2::int[]))`,
       [classIds, studentIds && studentIds.length ? studentIds : null]
     )).rows[0].n;
 
@@ -1451,7 +1451,8 @@ router.get('/dashboard', authenticateToken, requireRole(...STAFF), async (req, r
     const [students, counts] = await Promise.all([
       pool.query(
         `SELECT COUNT(DISTINCT cm.student_id)::int AS n FROM class_members cm
-         JOIN classes c ON c.id = cm.class_id JOIN users t ON t.id = c.teacher_id WHERE t.school_id = $1`, [schoolId]
+         JOIN classes c ON c.id = cm.class_id JOIN users t ON t.id = c.teacher_id
+         WHERE t.school_id = $1 AND cm.departed_at IS NULL`, [schoolId]
       ),
       pool.query(
         `SELECT status, COUNT(*)::int AS n FROM generated_report_cards WHERE school_id = $1 GROUP BY status`, [schoolId]

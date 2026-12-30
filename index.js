@@ -138,6 +138,7 @@ app.use('/api/composition-status', compositionStatusRoutes);
 app.use('/api/classroom-feed', classroomFeedRoutes);
 app.use('/api/class-moments', require('./routes/class_moments'));
 app.use('/api/presence', require('./routes/presence'));
+app.use('/api/attendance', require('./routes/attendance'));
 app.use('/api/public', require('./routes/public_moments'));
 app.use('/api/public/quizzes', require('./routes/public_quizzes'));
 app.use('/api/guest', require('./routes/guest'));

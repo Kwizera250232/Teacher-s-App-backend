@@ -321,7 +321,7 @@ router.get('/:id/students', authenticateToken, requireRole('teacher', 'head_teac
       `SELECT u.id, u.name, u.email, u.plaintext_password, u.phone, cm.joined_at, s.name AS school_name
        FROM class_members cm JOIN users u ON cm.student_id = u.id
        LEFT JOIN schools s ON u.school_id = s.id
-       WHERE cm.class_id = $1 AND u.role='student' AND (u.is_alumni=FALSE OR u.is_alumni IS NULL)
+       WHERE cm.class_id = $1 AND cm.departed_at IS NULL AND u.role='student' AND (u.is_alumni=FALSE OR u.is_alumni IS NULL)
        ORDER BY cm.joined_at`,
       [req.params.id]
     );
@@ -359,7 +359,7 @@ router.get('/:id/students/credentials', authenticateToken, requireRole('teacher'
     const studs = await pool.query(
       `SELECT u.id, u.name, u.email, u.plaintext_password, u.phone
        FROM class_members cm JOIN users u ON cm.student_id = u.id
-       WHERE cm.class_id = $1 AND u.role='student' AND (u.is_alumni=FALSE OR u.is_alumni IS NULL)
+       WHERE cm.class_id = $1 AND cm.departed_at IS NULL AND u.role='student' AND (u.is_alumni=FALSE OR u.is_alumni IS NULL)
        ORDER BY u.name`,
       [classId]
     );
@@ -394,7 +394,7 @@ router.get('/:id/classmates', authenticateToken, async (req, res) => {
        FROM class_members cm
        JOIN users u ON cm.student_id = u.id
        LEFT JOIN user_profiles p ON p.user_id = u.id
-       WHERE cm.class_id = $1
+       WHERE cm.class_id = $1 AND cm.departed_at IS NULL
        UNION
        SELECT u.id, u.name, u.role, u.email, c.created_at AS joined_at,
               p.avatar_path, p.dreams, p.favorite_lessons, p.hobbies, p.fears,

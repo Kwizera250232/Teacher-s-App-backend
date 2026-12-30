@@ -384,7 +384,7 @@ router.get('/:classId/overview', authenticateToken, requireRole('teacher', 'head
       `SELECT u.id AS student_id, u.name
        FROM class_members cm
        JOIN users u ON cm.student_id = u.id
-       WHERE cm.class_id = $1
+       WHERE cm.class_id = $1 AND cm.departed_at IS NULL
        ORDER BY u.name`,
       [classId]
     );
@@ -651,7 +651,7 @@ router.post('/:classId/notify-parents', authenticateToken, requireRole('teacher'
     const roster = await pool.query(
       `SELECT u.id AS student_id, u.name, cm.parent_email
        FROM class_members cm JOIN users u ON cm.student_id = u.id
-       WHERE cm.class_id = $1 ORDER BY u.name`,
+       WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`,
       [classId]
     );
 
@@ -1258,7 +1258,7 @@ router.get('/:classId/midterm-report/prefill', authenticateToken, requireRole('t
     const scores = studentId ? await subjectScores(classId, studentId) : {};
     const roster = (await pool.query(
       `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id
-       WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+       WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
     )).rows;
     res.json({ ...settings, scores: Object.values(scores), roster, locked_terms: await lockedTermsFor(classId) });
   } catch (err) {
@@ -1278,7 +1278,7 @@ router.post('/:classId/midterm-report', authenticateToken, requireRole('teacher'
 
     const student = (await pool.query(
       `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id
-       WHERE cm.class_id = $1 AND u.id = $2`, [classId, studentId]
+       WHERE cm.class_id = $1 AND cm.departed_at IS NULL AND u.id = $2`, [classId, studentId]
     )).rows[0];
     if (!student) return res.status(404).json({ error: 'Student not found in this class.' });
 
@@ -1331,7 +1331,7 @@ async function collectReportFiles(classId, body, user) {
   if (!(await sheetForTerm(classId, p.term))) return { error: NO_TERM_SHEET(p.term), status: 409 };
   let roster = (await pool.query(
     `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id
-     WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+     WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
   )).rows;
   const picked = Array.isArray(body.student_ids) ? body.student_ids.map((x) => parseInt(x, 10)).filter(Boolean) : null;
   if (picked) roster = roster.filter((s) => picked.includes(s.id));
@@ -1422,7 +1422,7 @@ function parseStudentIds(raw) {
 async function proclamationRows(classId, subjects, ids) {
   const roster = (await pool.query(
     `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id
-     WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+     WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
   )).rows.filter((s) => ids === null || ids.includes(s.id));
   const outOf = Math.max(subjects.length, 1) * 100;
   const rows = [];
@@ -1738,7 +1738,7 @@ function endtermSubjectRows(subjects, cat, exam) {
 /** Rank a class for the End-Term card (combined CAT+EXAM %). */
 async function endtermPositions(classId, subjects, sheetId) {
   const roster = (await pool.query(
-    `SELECT u.id FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1`, [classId]
+    `SELECT u.id FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL`, [classId]
   )).rows;
   const totals = [];
   for (const s of roster) {
@@ -2004,7 +2004,7 @@ router.get('/:classId/exam-marks', authenticateToken, requireRole('teacher', 'he
     if (!sheet) return res.json({ sheet: null, subjects: [], term: req.query.term, exam_total: 100, students: [] });
     const settings = await loadSettings(classId);
     const roster = (await pool.query(
-      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
     )).rows;
     const examRows = (await pool.query(
       `SELECT student_id, subject, marks_obtained::float AS m, total_marks::float AS t
@@ -2098,7 +2098,7 @@ router.get('/:classId/endterm-report/prefill', authenticateToken, requireRole('t
     const sheet = await getActiveSheet(classId);
     const tpl = await loadSchoolTemplate(await schoolIdForClass(classId));
     const roster = (await pool.query(
-      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
     )).rows;
     const examRows = (await pool.query(
       `SELECT DISTINCT student_id FROM exam_marks WHERE class_id = $1 AND sheet_id = $2`, [classId, sheet.id]
@@ -2123,7 +2123,7 @@ router.post('/:classId/endterm-report', authenticateToken, requireRole('teacher'
     const manage = await userCanManageClass(req.user, classId);
     if (!manage?.ok) return res.status(403).json({ error: 'You cannot generate reports for this class.' });
     const student = (await pool.query(
-      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND u.id = $2`, [classId, studentId]
+      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL AND u.id = $2`, [classId, studentId]
     )).rows[0];
     if (!student) return res.status(404).json({ error: 'Student not found in this class.' });
 
@@ -2158,7 +2158,7 @@ async function collectEndTermFiles(classId, body, user, req) {
   if (!manage?.ok) return { error: 'You cannot generate reports for this class.', status: 403 };
   const p = await resolveReportParams(classId, body);
   let roster = (await pool.query(
-    `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+    `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
   )).rows;
   const picked = Array.isArray(body?.student_ids) ? body.student_ids.map((x) => parseInt(x, 10)).filter(Boolean) : null;
   if (picked) roster = roster.filter((s) => picked.includes(s.id));
@@ -2245,7 +2245,7 @@ router.get('/reports-progress', authenticateToken, requireRole('head_teacher'), 
     const ids = classes.map((c) => c.id);
     const rosters = {};
     for (const r of (await pool.query(
-      `SELECT class_id, COUNT(*)::int AS n FROM class_members WHERE class_id = ANY($1::int[]) GROUP BY class_id`, [ids]
+      `SELECT class_id, COUNT(*)::int AS n FROM class_members WHERE class_id = ANY($1::int[]) AND departed_at IS NULL GROUP BY class_id`, [ids]
     )).rows) rosters[r.class_id] = r.n;
     const sheets = {};
     for (const r of (await pool.query(
@@ -2342,14 +2342,14 @@ router.post('/reports-parents/message', authenticateToken, requireRole('head_tea
     } else if (scope === 'class' && class_id) {
       targets = (await pool.query(
         `SELECT cm.class_id, u.id AS student_id, u.name AS student_name, cm.parent_email
-         FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1`, [class_id]
+         FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL`, [class_id]
       )).rows;
     } else if (scope === 'all') {
       targets = (await pool.query(
         `SELECT cm.class_id, u.id AS student_id, u.name AS student_name, cm.parent_email
          FROM class_members cm JOIN users u ON u.id = cm.student_id
          JOIN classes c ON c.id = cm.class_id JOIN users t ON t.id = c.teacher_id
-         WHERE t.school_id = $1`, [schoolId]
+         WHERE t.school_id = $1 AND cm.departed_at IS NULL`, [schoolId]
       )).rows;
     } else {
       return res.status(400).json({ error: 'Choose who to message: the whole school, one class, or one student.' });
@@ -2458,7 +2458,8 @@ router.get('/school-overview', authenticateToken, requireRole('head_teacher'), a
     const classes = (await pool.query(`SELECT COUNT(*)::int AS n FROM classes c JOIN users t ON t.id=c.teacher_id WHERE t.school_id=$1`, [schoolId])).rows[0].n;
     const students = (await pool.query(
       `SELECT COUNT(DISTINCT cm.student_id)::int AS n FROM class_members cm
-       JOIN classes c ON c.id=cm.class_id JOIN users t ON t.id=c.teacher_id WHERE t.school_id=$1`, [schoolId]
+       JOIN classes c ON c.id=cm.class_id JOIN users t ON t.id=c.teacher_id
+       WHERE t.school_id=$1 AND cm.departed_at IS NULL`, [schoolId]
     )).rows[0].n;
     const rep = (await pool.query(
       `SELECT status, COUNT(*)::int AS n FROM submitted_reports WHERE school_id=$1 GROUP BY status`, [schoolId]
@@ -2537,6 +2538,8 @@ router.get('/school-standings', authenticateToken, requireRole('head_teacher'), 
        JOIN users t ON t.id = c.teacher_id
        JOIN users u ON u.id = m.student_id
        WHERE t.school_id = $1
+         AND m.student_id NOT IN (
+           SELECT student_id FROM class_members WHERE class_id = m.class_id AND departed_at IS NOT NULL)
        GROUP BY m.class_id, c.name, c.subject, c.grade, t.name, m.student_id, u.name`, [schoolId]
     )).rows;
 
@@ -2629,7 +2632,7 @@ async function yearlySubjectRows(classId, studentId, sheets, subjects) {
 /** Rank the class by year average. */
 async function yearlyPositions(classId, sheets, subjects) {
   const roster = (await pool.query(
-    `SELECT u.id FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1`, [classId]
+    `SELECT u.id FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL`, [classId]
   )).rows;
   const totals = [];
   for (const s of roster) {
@@ -2777,7 +2780,7 @@ router.get('/:classId/yearly-report/prefill', authenticateToken, requireRole('te
     const sheets = numberedSheets(await termSheets(classId));
     const tpl = await loadSchoolTemplate(await schoolIdForClass(classId), 'yearly');
     const roster = (await pool.query(
-      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
     )).rows;
     res.json({
       class_name: settings.class_name, school_name: settings.school_name, district: settings.district,
@@ -2800,7 +2803,7 @@ router.post('/:classId/yearly-report', authenticateToken, requireRole('teacher',
     const manage = await userCanManageClass(req.user, classId);
     if (!manage?.ok) return res.status(403).json({ error: 'You cannot generate reports for this class.' });
     const student = (await pool.query(
-      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND u.id = $2`, [classId, studentId]
+      `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL AND u.id = $2`, [classId, studentId]
     )).rows[0];
     if (!student) return res.status(404).json({ error: 'Student not found in this class.' });
     const settings = await loadSettings(classId);
@@ -2838,7 +2841,7 @@ async function collectYearlyFiles(classId, body, user, req) {
   if (!(await hasActiveCard(classId, 'yearly'))) return { error: NO_CARD, status: 409 };
   const settings = await loadSettings(classId);
   let roster = (await pool.query(
-    `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 ORDER BY u.name`, [classId]
+    `SELECT u.id, u.name FROM class_members cm JOIN users u ON u.id = cm.student_id WHERE cm.class_id = $1 AND cm.departed_at IS NULL ORDER BY u.name`, [classId]
   )).rows;
   const picked = Array.isArray(body?.student_ids) ? body.student_ids.map((x) => parseInt(x, 10)).filter(Boolean) : null;
   if (picked) roster = roster.filter((s) => picked.includes(s.id));
