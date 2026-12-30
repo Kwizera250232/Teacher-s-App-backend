@@ -12,6 +12,7 @@ const {
   ensureSubscriptionSchema,
   getSchoolSubscription,
   schoolStudentCount,
+  priceForTierChoice,
   STUDENT_TIER_LIMIT,
   PRICE_STANDARD_RWF,
   PRICE_LARGE_RWF,
@@ -1232,12 +1233,15 @@ router.post('/subscription/pay', authenticateToken, requireRole('head_teacher', 
     const phone = String(req.body.phone || '');
     try { normalizePhone(phone); } catch (e) { return res.status(400).json({ error: e.message }); }
 
+    // Optional plan choice ('standard' | 'large'); enrollment rate is the floor
+    const amount = priceForTierChoice(String(req.body.plan_tier || ''), sub.price_rwf);
+
     const cfg = getConfig();
     let referenceId, status, mode;
     if (cfg.configured) {
       const result = await requestToPay({
         phone,
-        amount: sub.price_rwf,
+        amount,
         payerMessage: `UClass Premium - ${sub.school_name || 'School'} (1 year)`,
         payeeNote: 'UClass school subscription',
       });
@@ -1255,7 +1259,7 @@ router.post('/subscription/pay', authenticateToken, requireRole('head_teacher', 
       `INSERT INTO school_subscription_payments
          (school_id, payer_user_id, phone, amount_rwf, reference_id, status, mode, paid_at, period_end)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [schoolId, req.user.id, phone, sub.price_rwf, referenceId, status, mode,
+      [schoolId, req.user.id, phone, amount, referenceId, status, mode,
        status === 'SUCCESSFUL' ? new Date() : null,
        status === 'SUCCESSFUL' ? periodEnd : null]
     );
@@ -1271,7 +1275,7 @@ router.post('/subscription/pay', authenticateToken, requireRole('head_teacher', 
 
     res.status(202).json({
       reference_id: referenceId,
-      amount: sub.price_rwf,
+      amount,
       status,
       mode,
       demo: !cfg.configured,
