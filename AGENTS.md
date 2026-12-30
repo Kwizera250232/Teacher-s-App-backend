@@ -159,3 +159,11 @@ After deploy, these must return **401** without a token (not **404**): `POST /ap
 - Engine tests (no DB needed): `node scripts/test-report-cards.js` ? 16 checks.
 - Pin: `archiver ~7.0.1` — v8 dropped the callable `archiver('zip')` API and breaks `download.zip`.
 - Headers/footers: docxtemplater renders only `word/document.xml`; scalar `{{field}}` tags in `word/header*.xml`/`word/footer*.xml` are filled by `fillHeaderFooterScalars` in `lib/docxEngine.js` (no loop support there).
+
+### Attendance, leave & student departures (mounted at `/api/attendance`)
+
+- Schema: `lib/attendanceSchema.js` (`ensureAttendanceSchema()` at module load in `routes/attendance.js`) — `attendance_sessions` + `attendance_records` (daily student roll, one session per class per day), `staff_attendance` (daily staff roll per school, marked by HT), `leave_requests` (teacher → HT workflow; `messages` JSONB thread; status `pending`/`approved`/`rejected`/`explanation`), and `class_members.departed_at`/`departure_destination`/`departure_note`/`departure_marked_by`.
+- **Departed students** (`departed_at IS NOT NULL`) are excluded from every live roster via `cm.departed_at IS NULL` in classes.js / cat_marks.js / report_cards.js / reportData.js — marks and history stay. Undo via `POST /attendance/members/:memberId/return`.
+- Student roll: `GET/POST /attendance/class/:classId/roll?date=` (manage access), `GET .../summary`, `GET .../departed`. Parents of students newly marked absent get a `parent_notifications` alert (type `attendance_absent`).
+- HT: `GET /attendance/school/overview?date=` (per-class today + 3-day absent streaks = dropout early-warning), `GET/POST /attendance/staff/roll` (teachers on approved leave surface as `leave` automatically), `GET /attendance/leave/inbox`, `POST /attendance/leave/:id/decide` (`approved`|`rejected`|`explanation`), teacher replies via `POST /attendance/leave/:id/reply` (back to `pending`).
+- Report card `attendance_present`/`attendance_total`/`attendance_percent` auto-fill from the roll in `lib/reportData.js buildReportData` when the teacher didn't enter days manually.
