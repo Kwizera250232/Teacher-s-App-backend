@@ -482,6 +482,90 @@ router.post('/leave', authenticateToken, requireRole('teacher', 'head_teacher'),
   }
 });
 
+// GET /leave/analytics?period=month|term|year — HT: per-teacher leave intelligence
+router.get('/leave/analytics', authenticateToken, async (req, res) => {
+  try {
+    if (!htOnly(req, res)) return;
+    const period = ['month', 'term', 'year'].includes(req.query.period) ? req.query.period : 'term';
+    const span = { month: '1 month', term: '3 months', year: '1 year' }[period];
+
+    const teachers = (await pool.query(
+      `SELECT id, name, role FROM users WHERE school_id = $1 AND role IN ('teacher','head_teacher') ORDER BY name`,
+      [req.user.school_id]
+    )).rows;
+
+    const requests = (await pool.query(
+      `SELECT lr.*, t.name AS teacher_name
+       FROM leave_requests lr JOIN users t ON t.id = lr.teacher_id
+       WHERE lr.school_id = $1 AND lr.created_at >= NOW() - $2::interval
+       ORDER BY lr.created_at DESC`,
+      [req.user.school_id, span]
+    )).rows;
+
+    const att = (await pool.query(
+      `SELECT staff_id,
+              COUNT(*) FILTER (WHERE status IN ('present','late','excused')) AS good,
+              COUNT(*) AS total
+       FROM staff_attendance WHERE school_id = $1 AND attendance_date >= CURRENT_DATE - $2::interval
+       GROUP BY staff_id`,
+      [req.user.school_id, span]
+    )).rows;
+    const attMap = Object.fromEntries(att.rows.map((a) => [a.staff_id, Number(a.total) ? Math.round((Number(a.good) / Number(a.total)) * 100) : null]));
+
+    const todayStr = today();
+    const per = teachers.map((t) => {
+      const rs = requests.filter((r) => r.teacher_id === t.id);
+      const approved = rs.filter((r) => r.status === 'approved');
+      const leaveDays = approved.reduce((n, r) => n + Math.max(0, Math.round((new Date(r.to_date) - new Date(r.from_date)) / 86400000) + 1), 0);
+      const retro = rs.filter((r) => r.from_date < todayStr && new Date(r.created_at).toISOString().slice(0, 10) > r.from_date).length;
+      const vague = rs.filter((r) => r.leave_type === 'other' && String(r.reason || '').trim().length < 15).length;
+      // classic flag: leaves that hug the weekend (start Friday or end Monday)
+      const edge = approved.filter((r) => new Date(r.from_date).getDay() === 5 || new Date(r.to_date).getDay() === 1).length;
+      const attendancePct = attMap[t.id] ?? null;
+
+      let score = 100;
+      const signals = [];
+      if (leaveDays > 0) { const d = Math.min(25, Math.round(leaveDays * 1.5)); score -= d; signals.push(`used ${leaveDays} leave day${leaveDays > 1 ? 's' : ''}`); }
+      if (retro) { score -= Math.min(30, retro * 10); signals.push(`${retro} retroactive request${retro > 1 ? 's' : ''}`); }
+      if (vague) { score -= vague * 8; signals.push(`${vague} vague "other" reason${vague > 1 ? 's' : ''}`); }
+      if (approved.length && edge / approved.length > 0.5) { score -= 10; signals.push('leave tends to hug weekends'); }
+      if (rs.filter((r) => r.status === 'rejected').length) { score -= rs.filter((r) => r.status === 'rejected').length * 5; signals.push('had requests rejected'); }
+      if (attendancePct !== null && attendancePct < 90) { score -= Math.min(20, Math.round((90 - attendancePct) / 2)); signals.push(`marked present only ${attendancePct}%`); }
+      score = Math.max(0, Math.min(100, score));
+
+      const strongest =
+        !rs.length ? 'never asked for leave' :
+        attendancePct !== null && attendancePct >= 95 ? `present ${attendancePct}% of the time` :
+        retro === 0 ? 'always asks in advance' :
+        leaveDays <= 3 ? 'low leave use' : 'keeps requests short';
+      const klass = score >= 85 ? { id: 'rock_solid', label: '⭐ Rock solid' }
+        : score >= 70 ? { id: 'reliable', label: '✅ Reliable' }
+        : score >= 50 ? { id: 'watch', label: '👀 Watch closely' }
+        : { id: 'attention', label: '⚠ Attention needed' };
+
+      return {
+        teacher_id: t.id, name: t.name, role: t.role,
+        requests: rs.length, approved: approved.length, rejected: rs.filter((r) => r.status === 'rejected').length,
+        leave_days: leaveDays, attendance_pct: attendancePct, score, classification: klass,
+        strongest, concerns: signals,
+        types: rs.reduce((acc, r) => ({ ...acc, [r.leave_type]: (acc[r.leave_type] || 0) + 1 }), {}),
+        last_request: rs[0]?.created_at || null,
+      };
+    });
+
+    const asked = per.filter((p) => p.requests > 0);
+    res.json({
+      period,
+      teachers: per.sort((a, b) => a.score - b.score),
+      most_leave: asked.length ? asked.reduce((m, p) => (p.leave_days > m.leave_days ? p : m), asked[0]) : null,
+      never_asked: per.filter((p) => !p.requests).map((p) => ({ teacher_id: p.teacher_id, name: p.name })),
+    });
+  } catch (err) {
+    console.error('[attendance/leave analytics]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 // GET /leave/mine — teacher's own requests
 router.get('/leave/mine', authenticateToken, requireRole('teacher', 'head_teacher'), async (req, res) => {
   try {
