@@ -32,7 +32,7 @@ function momentSelectSql(extraWhere = '', extraParams = []) {
       SELECT m.*,
              u.name AS teacher_name,
              u.email AS teacher_email,
-             p.avatar_path AS teacher_avatar_path,
+             COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS teacher_avatar_path,
              c.name AS class_name,
              COALESCE(
                (SELECT json_agg(json_build_object(
@@ -164,7 +164,7 @@ router.get('/shared-feed', authenticateToken, async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 40);
     const rows = await pool.query(
       `SELECT s.id AS share_id, s.share_token, s.channel, s.created_at AS shared_at,
-              s.sharer_id, sh.name AS sharer_name, p.avatar_path AS sharer_avatar_path,
+              s.sharer_id, sh.name AS sharer_name, COALESCE(sh.avatar_url, sh.avatar_path, p.avatar_path) AS sharer_avatar_path,
               m.id AS moment_id, m.description, m.published_at, m.class_id,
               c.name AS class_name, u.name AS teacher_name,
               COALESCE(
@@ -357,7 +357,7 @@ router.post('/', authenticateToken, momentPhotosMiddleware(), async (req, res) =
     }));
 
     const teacherRow = await pool.query(
-      `SELECT u.name, p.avatar_path
+      `SELECT u.name, COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS avatar_path
        FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
        WHERE u.id = $1`,
       [req.user.id]
@@ -449,7 +449,7 @@ router.get('/:id/comments', authenticateToken, async (req, res) => {
     }
     const rows = await pool.query(
       `SELECT cc.id, cc.body, cc.created_at, cc.user_id,
-              u.name AS user_name, u.role AS user_role, p.avatar_path AS user_avatar_path
+              u.name AS user_name, u.role AS user_role, COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS user_avatar_path
        FROM class_moment_comments cc
        JOIN users u ON u.id = cc.user_id
        LEFT JOIN user_profiles p ON p.user_id = u.id
@@ -489,7 +489,7 @@ router.post('/:id/comments', authenticateToken, async (req, res) => {
     );
     const c = ins.rows[0];
     const meta = await pool.query(
-      `SELECT u.name AS user_name, u.role AS user_role, p.avatar_path AS user_avatar_path
+      `SELECT u.name AS user_name, u.role AS user_role, COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS user_avatar_path
        FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id WHERE u.id = $1`,
       [req.user.id]
     );

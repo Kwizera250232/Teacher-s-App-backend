@@ -26,7 +26,7 @@ router.get('/online', authenticateToken, async (req, res) => {
     // scope=all → every teacher online on UClass right now (not just my school)
     if (req.query.scope === 'all' || req.query.all === '1') {
       const rows = await pool.query(
-        `SELECT DISTINCT u.id, u.name, u.role, p.avatar_path AS avatar_path, u.last_seen_at,
+        `SELECT DISTINCT u.id, u.name, u.role, COALESCE(u.avatar_url, u.avatar_path, p.avatar_path) AS avatar_path, u.last_seen_at,
                 s.name AS school_name
          FROM users u
          LEFT JOIN user_profiles p ON p.user_id = u.id
