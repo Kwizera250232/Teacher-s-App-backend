@@ -300,7 +300,7 @@ router.get('/school/overview', authenticateToken, async (req, res) => {
     if (!htOnly(req, res)) return;
     const date = isDate(req.query.date) ? req.query.date : today();
     const classes = (await pool.query(
-      `SELECT c.id, c.name,
+      `SELECT c.id, c.name, tu.name AS teacher_name,
               (SELECT COUNT(*) FROM class_members m WHERE m.class_id = c.id AND m.departed_at IS NULL) AS students,
               s.id AS session_id,
               (SELECT COUNT(*) FROM attendance_records r WHERE r.session_id = s.id AND r.status = 'present') AS present,
