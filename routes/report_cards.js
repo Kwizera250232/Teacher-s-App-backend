@@ -1,5 +1,5 @@
 ﻿/**
- * Report Card Generation System â€” routes mounted at /api/report-cards.
+ * Report Card Generation System — routes mounted at /api/report-cards.
  *
  * School-owned DOCX templates (mid_term / end_term / yearly), field mapping,
  * grading config, reporting periods, bulk generation jobs, validation,
@@ -56,7 +56,7 @@ function normLevel(v) {
   return TEMPLATE_LEVELS.has(s) ? s : null;
 }
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ───────────────────────── helpers ─────────────────────────
 
 function schoolIdOf(req) {
   return req.user?.school_id || null;
@@ -133,10 +133,10 @@ const templateUpload = multer({
   },
 }).fields([
   { name: 'file', maxCount: 1 },      // front page (required)
-  { name: 'file_back', maxCount: 1 }, // back page (optional â€” merged after a page break)
+  { name: 'file_back', maxCount: 1 }, // back page (optional — merged after a page break)
 ]);
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ field vocabulary â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ───────────────────────── field vocabulary ─────────────────────────
 
 router.get('/fields', authenticateToken, requireRole(...STAFF), (_req, res) => {
   res.json({ scalars: SCALAR_FIELDS, subjects: SUBJECT_FIELDS, terms: TERM_FIELDS });
@@ -796,7 +796,7 @@ async function runJob(jobId) {
       ? (await pool.query('SELECT * FROM report_template_versions WHERE id = $1', [job.template_version_id])).rows[0]
       : null;
 
-    // per-level template context (cached by version id) â€” explicit job version wins
+    // per-level template context (cached by version id) — explicit job version wins
     const ctxCache = new Map();
     const ctxFor = async (classLevel) => {
       const v = forcedVersion || await resolveTemplateVersion(job.school_id, period.report_type, null, classLevel);
@@ -1137,7 +1137,7 @@ router.get('/jobs/:id/download.zip', authenticateToken, requireRole(...STAFF), a
   }
 });
 
-// One combined PDF (requires pdf files â€” LibreOffice must be on the server)
+// One combined PDF (requires pdf files — LibreOffice must be on the server)
 router.get('/jobs/:id/download.pdf', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
     const job = await getJobChecked(req, res);
@@ -1147,7 +1147,7 @@ router.get('/jobs/:id/download.pdf', authenticateToken, requireRole(...STAFF), a
        WHERE g.job_id = $1 AND g.pdf_path IS NOT NULL ORDER BY u.name`, [job.id]
     )).rows;
     if (!reports.length) {
-      return res.status(409).json({ error: 'No PDF files â€” PDF conversion needs LibreOffice (soffice) installed on the server. Download the DOCX zip instead.' });
+      return res.status(409).json({ error: 'No PDF files — PDF conversion needs LibreOffice (soffice) installed on the server. Download the DOCX zip instead.' });
     }
     const { PDFDocument } = require('pdf-lib');
     const merged = await PDFDocument.create();
@@ -1354,7 +1354,7 @@ router.post('/reports/:id/unpublish', authenticateToken, requireRole('head_teach
   }
 });
 
-// regenerate one report (after mark corrections) â€” reuses its job's period+template
+// regenerate one report (after mark corrections) — reuses its job's period+template
 router.post('/reports/:id/regenerate', authenticateToken, requireRole(...STAFF), async (req, res) => {
   try {
     const g = await getReportChecked(req, res);
