@@ -14,18 +14,18 @@ const auth = authenticateToken;
 const avatarLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, message: { error: 'Too many uploads, try again later.' } });
 const subscribeLimiter = rateLimit({ windowMs: 60 * 1000, max: 20, message: { error: 'Too many requests, slow down.' } });
 
-// â”€â”€ Ensure upload directory exists â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Ensure upload directory exists ────────────────────────────────────────────
 const uploadDir = process.env.VERCEL ? path.join('/tmp', 'uploads', 'avatars') : path.join(__dirname, '../uploads/avatars');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-// â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Helpers ───────────────────────────────────────────────────────────────────
 const safeArray = (val) => Array.isArray(val) ? val : [];
 
 const ALLOWED_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
 
-// â”€â”€ Avatar upload â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Avatar upload ─────────────────────────────────────────────────────────────
 const storage = multer.diskStorage({
   destination: uploadDir,
   filename: (req, file, cb) => {
@@ -45,7 +45,7 @@ const upload = multer({
   },
 });
 
-// â”€â”€ Input validation helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Input validation helper ───────────────────────────────────────────────────
 function validateProfileInput({ phone, home_address, dreams, fears }) {
   if (phone && phone.length > 25) return 'Phone number too long (max 25 chars).';
   if (home_address && home_address.length > 200) return 'Address too long (max 200 chars).';
@@ -54,7 +54,7 @@ function validateProfileInput({ phone, home_address, dreams, fears }) {
   return null;
 }
 
-// â”€â”€ GET /api/profile/me â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── GET /api/profile/me ───────────────────────────────────────────────────────
 router.get('/me', auth, async (req, res) => {
   try {
     const result = await pool.query(
@@ -74,7 +74,7 @@ router.get('/me', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ GET /api/profile/contacts/list  (MUST be before /:id) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── GET /api/profile/contacts/list  (MUST be before /:id) ────────────────────
 router.get('/contacts/list', auth, async (req, res) => {
   try {
     let rows;
@@ -178,7 +178,7 @@ router.get('/contacts/list', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ GET /api/profile/:id  (view another user's profile) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── GET /api/profile/:id  (view another user's profile) ──────────────────────
 router.get('/:id', auth, async (req, res) => {
   try {
     const targetId = parseInt(req.params.id);
@@ -232,7 +232,7 @@ router.get('/:id', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ PUT /api/profile/me  â€” update profile fields â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── PUT /api/profile/me  — update profile fields ─────────────────────────────
 router.put('/me', auth, async (req, res) => {
   const { phone, home_address, schools, dreams, favorite_lessons, hobbies, fears } = req.body;
 
@@ -269,7 +269,7 @@ router.put('/me', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ POST /api/profile/me/avatar â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── POST /api/profile/me/avatar ───────────────────────────────────────────────
 router.post('/me/avatar', auth, avatarLimiter, upload.single('avatar'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
   const avatarPath = `/uploads/avatars/${req.file.filename}`;
@@ -293,7 +293,7 @@ router.post('/me/avatar', auth, avatarLimiter, upload.single('avatar'), async (r
   }
 });
 
-// â”€â”€ POST /api/profile/:id/subscribe  â€” atomic toggle â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── POST /api/profile/:id/subscribe  — atomic toggle ─────────────────────────
 router.post('/:id/subscribe', auth, subscribeLimiter, async (req, res) => {
   const targetId = parseInt(req.params.id);
   if (Number.isNaN(targetId) || targetId <= 0) return res.status(400).json({ error: 'Invalid user ID.' });
