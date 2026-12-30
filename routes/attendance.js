@@ -345,6 +345,40 @@ router.get('/school/overview', authenticateToken, async (req, res) => {
   }
 });
 
+// GET /school/month?month=YYYY-MM — per-day school totals for the HT calendar
+router.get('/school/month', authenticateToken, async (req, res) => {
+  try {
+    if (!htOnly(req, res)) return;
+    const month = /^\d{4}-\d{2}$/.test(req.query.month || '') ? `${req.query.month}-01` : null;
+    if (!month) return res.status(400).json({ error: 'month=YYYY-MM is required.' });
+    const days = (await pool.query(
+      `SELECT s.attendance_date AS date,
+              COUNT(DISTINCT s.class_id)::int AS classes_marked,
+              COUNT(*) FILTER (WHERE r.status = 'present')::int AS present,
+              COUNT(*) FILTER (WHERE r.status = 'late')::int AS late,
+              COUNT(*) FILTER (WHERE r.status = 'absent')::int AS absent,
+              COUNT(*) FILTER (WHERE r.status = 'excused')::int AS excused,
+              COUNT(r.id)::int AS marked
+       FROM attendance_sessions s
+       JOIN attendance_records r ON r.session_id = s.id
+       JOIN classes c ON c.id = s.class_id
+       JOIN users tu ON tu.id = c.teacher_id
+       WHERE tu.school_id = $1 AND date_trunc('month', s.attendance_date) = $2::date
+       GROUP BY s.attendance_date ORDER BY s.attendance_date`,
+      [req.user.school_id, month]
+    )).rows;
+    const totalClasses = (await pool.query(
+      `SELECT COUNT(*)::int AS n FROM classes c JOIN users tu ON tu.id = c.teacher_id
+       WHERE tu.school_id = $1`,
+      [req.user.school_id]
+    )).rows[0].n;
+    res.json({ month: month.slice(0, 7), days, total_classes: totalClasses });
+  } catch (err) {
+    console.error('[attendance/month]', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
 // GET /staff/roll?date= — school's staff + marks for the day
 router.get('/staff/roll', authenticateToken, async (req, res) => {
   try {
