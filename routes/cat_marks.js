@@ -2573,6 +2573,12 @@ router.get('/school-standings', authenticateToken, requireRole('head_teacher'), 
     const schoolId = req.user.school_id;
     if (!schoolId) return res.json({ classes: [], top_students: [] });
 
+    // ?type=all|cat|exam — standings card filter (CAT & exam / CAT only / exam only)
+    const type = ['cat', 'exam'].includes(req.query.type) ? req.query.type : 'all';
+    const sources = [];
+    if (type !== 'exam') sources.push('SELECT class_id, student_id, marks_obtained, total_marks FROM cat_marks');
+    if (type !== 'cat') sources.push('SELECT class_id, student_id, marks_obtained, total_marks FROM exam_marks');
+
     const rows = (await pool.query(
       `SELECT m.class_id, c.name AS class_name, c.subject, c.grade, t.name AS teacher_name,
               m.student_id, u.name AS student_name,
@@ -2581,9 +2587,7 @@ router.get('/school-standings', authenticateToken, requireRole('head_teacher'), 
               SUM(m.marks_obtained)::float AS marks,
               SUM(COALESCE(NULLIF(m.total_marks,0),100))::float AS total
        FROM (
-         SELECT class_id, student_id, marks_obtained, total_marks FROM cat_marks
-         UNION ALL
-         SELECT class_id, student_id, marks_obtained, total_marks FROM exam_marks
+         ${sources.join('\n         UNION ALL\n         ')}
        ) m
        JOIN classes c ON c.id = m.class_id
        JOIN users t ON t.id = c.teacher_id
