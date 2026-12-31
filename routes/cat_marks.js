@@ -313,6 +313,26 @@ async function pickFolder(){
 </body></html>`);
 });
 
+// GET /report-folder/:token/files — JSON file list so the app can browse the
+// folder one report at a time (the HTML folder page can't render in an iframe)
+router.get('/report-folder/:token/files', (req, res) => {
+  const folder = loadReportFolder(req.params.token);
+  if (!folder) return res.status(404).json({ error: 'Folder expired.' });
+  const base = publicApiBase(req);
+  res.setHeader('Cache-Control', 'no-store, must-revalidate');
+  res.json({
+    ok: true,
+    class_name: folder.meta.className || '',
+    term: folder.meta.term || '',
+    school_name: folder.meta.schoolName || '',
+    files: folder.files.map((f) => ({
+      name: f,
+      size_kb: Math.max(1, Math.round(fs.statSync(path.join(folder.dir, f)).size / 1024)),
+      url: `${base}/api/catmarks/report-folder/${req.params.token}/${encodeURIComponent(f)}`,
+    })),
+  });
+});
+
 // GET /report-folder/:token/:file — download one Word report from the folder
 router.get('/report-folder/:token/:file', (req, res) => {
   const folder = loadReportFolder(req.params.token);

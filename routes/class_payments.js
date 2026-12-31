@@ -189,6 +189,27 @@ router.post('/:classId/pay', authenticateToken, requireRole('student'), async (r
     // Renewal allowed while still active — on SUCCESSFUL the expiry stacks on top
     // of the remaining days (see pay-status), so paying early never loses days.
     const cfg = getConfig();
+
+    // Double-tap guard: a recent unanswered MoMo request must not fire a second
+    // debit prompt — return the existing reference so the app polls that one.
+    const pending = (await pool.query(
+      `SELECT reference_id FROM class_payments
+       WHERE class_id=$1 AND student_id=$2 AND status='PENDING' AND mode<>'demo'
+         AND created_at > NOW() - INTERVAL '10 minutes'
+       ORDER BY id DESC LIMIT 1`,
+      [classId, req.user.id]
+    )).rows[0];
+    if (pending) {
+      return res.status(202).json({
+        reference_id: pending.reference_id,
+        amount: s.amount_rwf,
+        status: 'PENDING',
+        mode: cfg.live ? 'live' : 'sandbox',
+        already_pending: true,
+        message: 'A payment request is already waiting on your phone — approve it or wait a few minutes for it to expire.',
+      });
+    }
+
     const cls = (await pool.query('SELECT name FROM classes WHERE id=$1', [classId])).rows[0];
     let referenceId, status, mode;
 
