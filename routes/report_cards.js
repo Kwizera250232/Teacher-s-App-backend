@@ -1215,7 +1215,8 @@ router.get('/reports', authenticateToken, requireRole(...STAFF), async (req, res
     const rows = (await pool.query(
       `SELECT g.id, g.job_id, g.student_id, u.name AS student_name, g.class_id, c.name AS class_name,
               g.status, g.validation, g.published_at, g.created_at, p.name AS period_name, p.report_type, p.academic_year,
-              g.docx_path IS NOT NULL AS has_docx, g.pdf_path IS NOT NULL AS has_pdf
+              g.docx_path IS NOT NULL AS has_docx, g.pdf_path IS NOT NULL AS has_pdf,
+              (g.data_snapshot->>'overall_average')::float AS overall_average
        FROM generated_report_cards g
        JOIN users u ON u.id = g.student_id
        LEFT JOIN classes c ON c.id = g.class_id
@@ -1349,6 +1350,64 @@ router.post('/reports/:id/unpublish', authenticateToken, requireRole('head_teach
     );
     await auditLog({ schoolId: g.school_id, userId: req.user.id, action: 'report_unpublished', entity: 'generated_report_cards', entityId: g.id });
     res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// "Approve & Publish Set" — one click approves reviewable reports of a class set and publishes them.
+// Flagged reports (missing_marks, invalid_marks, calculation_error…) stay untouched — they need
+// per-report approve-exception.
+router.post('/approve-class-set', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+  try {
+    const schoolId = await userSchool(req, res);
+    const { period_id, class_id } = req.body || {};
+    if (!schoolId || !period_id || !class_id) return res.status(400).json({ error: 'period_id and class_id are required.' });
+    if (!canAdminister(req.user, schoolId)) return res.status(403).json({ error: 'Not allowed.' });
+    const approved = await pool.query(
+      `UPDATE generated_report_cards SET status='approved'
+       WHERE school_id=$1 AND period_id=$2 AND class_id=$3
+         AND status IN ('pending','ready','ready_for_approval','missing_comments')`,
+      [schoolId, period_id, class_id]
+    );
+    const published = await pool.query(
+      `UPDATE generated_report_cards SET status='published', published_at=NOW(), published_by=$4
+       WHERE school_id=$1 AND period_id=$2 AND class_id=$3 AND status='approved'`,
+      [schoolId, period_id, class_id, req.user.id]
+    );
+    await auditLog({ schoolId, userId: req.user.id, action: 'reports_published', entity: 'generated_report_cards', entityId: class_id, meta: { period_id, count: published.rowCount } });
+    res.json({ ok: true, approved: approved.rowCount, published: published.rowCount });
+  } catch (e) {
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// "Request Revision" — flags the class set's reports with an HT note and notifies the class teacher.
+router.post('/request-revision', authenticateToken, requireRole('head_teacher', 'admin'), async (req, res) => {
+  try {
+    const schoolId = await userSchool(req, res);
+    const { period_id, class_id, note } = req.body || {};
+    if (!schoolId || !period_id || !class_id) return res.status(400).json({ error: 'period_id and class_id are required.' });
+    if (!canAdminister(req.user, schoolId)) return res.status(403).json({ error: 'Not allowed.' });
+    const entry = JSON.stringify([{ code: 'revision_requested', message: String(note || 'Please review and correct this report set.'), by: req.user.id, at: new Date().toISOString() }]);
+    const up = await pool.query(
+      `UPDATE generated_report_cards SET validation = COALESCE(validation,'[]'::jsonb) || $4::jsonb
+       WHERE school_id=$1 AND period_id=$2 AND class_id=$3 AND status <> 'published'`,
+      [schoolId, period_id, class_id, entry]
+    );
+    const cls = (await pool.query(
+      `SELECT c.name, c.teacher_id, t.name AS teacher_name FROM classes c JOIN users t ON t.id = c.teacher_id WHERE c.id = $1`, [class_id]
+    )).rows[0];
+    if (cls?.teacher_id && cls.teacher_id !== req.user.id) {
+      await pool.query(
+        `INSERT INTO user_notifications (user_id, type, title, body, payload) VALUES ($1,'report_revision_requested',$2,$3,$4)`,
+        [cls.teacher_id, 'Revision requested on report cards',
+         `The head teacher asked for a revision on the ${cls.name} report card set${note ? `: ${note}` : '.'}`,
+         JSON.stringify({ class_id, period_id, url: '/teacher' })]
+      ).catch(() => {});
+    }
+    await auditLog({ schoolId, userId: req.user.id, action: 'report_revision_requested', entity: 'generated_report_cards', entityId: class_id, meta: { period_id, note: note || null } });
+    res.json({ ok: true, flagged: up.rowCount, teacher: cls?.teacher_name || null });
   } catch (e) {
     res.status(500).json({ error: 'Internal server error.' });
   }
